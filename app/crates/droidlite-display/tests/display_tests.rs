@@ -4,11 +4,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use droidlite_display::{
     build_default_decoder_chain, build_scrcpy_launch_args, encode_control_message,
-    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_toolbar, hit_test_update_banner,
-    map_pointer_to_guest, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
-    toolbar_button_event, validate_dropped_apk, ControlMessage, DecoderChain, DisplayConfig,
-    DisplayError, H264Decoder, ScrcpyStreamHandle, StreamState, ToolbarButton, TouchAction,
-    UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
+    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button, hit_test_toolbar,
+    hit_test_update_banner, map_pointer_to_guest, parse_scrcpy_video_header,
+    render::render_ui_frame, render::Canvas, toolbar_button_event, validate_dropped_apk,
+    viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig, DisplayError,
+    H264Decoder, ScrcpyStreamHandle, StreamState, ToolbarButton, TouchAction, UpdateBannerAction,
+    UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -432,4 +433,16 @@ fn render_ui_frame_draws_update_notification_banner_without_panic() {
     // Verify the banner rendered non-black border pixels at y=44.
     let idx = ((45 * 440) + 100) * 4;
     assert!(canvas.pixels[idx + 1] > 100);
+}
+
+#[test]
+fn action_button_hit_test_matches_rendered_button_rect() {
+    let win = (440, 820);
+    let guest = (720, 1280);
+    let (bx, by, bw, bh) = action_button_rect(win, guest, false);
+    let cx = (bx + bw / 2) as f32;
+    let cy = (by + bh / 2) as f32;
+    assert_eq!(hit_test_action_button((cx, cy), win, guest, true), Some(true));
+    assert_eq!(hit_test_action_button((cx, cy), win, guest, false), None);
+    assert_eq!(hit_test_action_button((10.0, 10.0), win, guest, true), None);
 }

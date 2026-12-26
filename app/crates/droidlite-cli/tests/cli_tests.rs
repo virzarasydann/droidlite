@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
-use droidlite_cli::DroidLiteApp;
+use droidlite_cli::{find_base_image_in, DroidLiteApp};
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
 };
@@ -374,5 +374,29 @@ fn cleanup_stale_adb_disconnects_offline_device() {
 
     assert_eq!(app.cleanup_stale_adb(5555).unwrap(), 1);
     assert!(events.borrow().iter().any(|e| e.contains("disconnect 127.0.0.1:5555")));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn find_base_image_in_discovers_local_and_android_sdk_x86_64_images() {
+    let (root, paths) = unique_paths("find-img");
+    let sdk = root.join("AndroidSdk");
+    let sdk_img = sdk
+        .join("system-images")
+        .join("android-33")
+        .join("default")
+        .join("x86_64")
+        .join("system.img");
+    fs::create_dir_all(sdk_img.parent().unwrap()).unwrap();
+    fs::write(&sdk_img, b"img").unwrap();
+
+    assert_eq!(
+        find_base_image_in(&paths.base_dir, &[sdk.clone()]),
+        Some(sdk_img)
+    );
+
+    let local_img = paths.base_dir.join("system.img");
+    fs::write(&local_img, b"local").unwrap();
+    assert_eq!(find_base_image_in(&paths.base_dir, &[sdk]), Some(local_img));
     let _ = fs::remove_dir_all(&root);
 }

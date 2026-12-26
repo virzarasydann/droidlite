@@ -36,6 +36,7 @@ pub struct DroidLiteApp<
     overlay_runner: O,
     pid_checker: C,
     qemu_bin: PathBuf,
+    base_image_override: Option<PathBuf>,
     flutter_bin: Option<PathBuf>,
     active_port: Option<u16>,
     boot_timeout: Duration,
@@ -57,6 +58,7 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe>
             } else {
                 "qemu-system-x86_64"
             }),
+            base_image_override: None,
             flutter_bin: None,
             active_port: None,
             boot_timeout: Duration::from_secs(60),
@@ -79,6 +81,7 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe, O: OverlayRunner, C: PidCheck
             overlay_runner,
             pid_checker: self.pid_checker,
             qemu_bin: self.qemu_bin,
+            base_image_override: self.base_image_override,
             flutter_bin: self.flutter_bin,
             active_port: self.active_port,
             boot_timeout: self.boot_timeout,
@@ -97,6 +100,7 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe, O: OverlayRunner, C: PidCheck
             overlay_runner: self.overlay_runner,
             pid_checker,
             qemu_bin: self.qemu_bin,
+            base_image_override: self.base_image_override,
             flutter_bin: self.flutter_bin,
             active_port: self.active_port,
             boot_timeout: self.boot_timeout,
@@ -106,6 +110,11 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe, O: OverlayRunner, C: PidCheck
 
     pub fn with_qemu_bin(mut self, qemu_bin: PathBuf) -> Self {
         self.qemu_bin = qemu_bin;
+        self
+    }
+
+    pub fn with_base_image(mut self, base_image: PathBuf) -> Self {
+        self.base_image_override = Some(base_image);
         self
     }
 
@@ -217,12 +226,17 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe, O: OverlayRunner, C: PidCheck
             },
         };
 
+        let base_image = self
+            .base_image_override
+            .clone()
+            .unwrap_or_else(|| paths.base_dir.join("system.img"));
+
         let spec = VmStartSpec {
             qemu_bin: self.qemu_bin.clone(),
             target_os: self.probe.target_os(),
             accel: report.accel,
             config: cfg.clone(),
-            base_image: paths.base_dir.join("system.img"),
+            base_image,
             overlay_path: paths.overlay_path.clone(),
             qmp_endpoint,
             quick_boot_tag,
@@ -423,14 +437,20 @@ impl<B: VmBackend, R: CommandRunner, P: HostProbe, O: OverlayRunner, C: PidCheck
         };
         checks.push(flutter_check);
 
-        let base_img = paths.base_dir.join("system.img");
+        let base_img = self
+            .base_image_override
+            .clone()
+            .unwrap_or_else(|| paths.base_dir.join("system.img"));
         checks.push(DoctorCheck {
             name: "base_image".to_string(),
             ok: base_img.is_file(),
             detail: if base_img.is_file() {
                 format!("present at {}", base_img.display())
             } else {
-                format!("missing at {} (run droidlite init)", base_img.display())
+                format!(
+                    "missing at {} (run droidlite setup or install Android 13 x86_64 image)",
+                    base_img.display()
+                )
             },
         });
 

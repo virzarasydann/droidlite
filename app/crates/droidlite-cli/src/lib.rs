@@ -1,6 +1,11 @@
 pub mod orchestrator;
+pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
+pub use setup::{
+    discover_sdk_roots, find_base_image, find_base_image_in, find_qemu_binary_in, run_auto_setup,
+    SetupSummary,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -102,46 +107,12 @@ pub enum Command {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// Download scrcpy-server, detect/install QEMU, and locate Android 13 x86_64 base image.
+    Setup,
 }
 
 pub fn find_qemu_binary(data_root: &Path) -> Option<PathBuf> {
-    let qemu_name = if cfg!(target_os = "windows") {
-        "qemu-system-x86_64.exe"
-    } else {
-        "qemu-system-x86_64"
-    };
-    if let Some(p) = which_in_path(qemu_name) {
-        return Some(p);
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for candidate in [
-                dir.join(qemu_name),
-                dir.join("qemu").join(qemu_name),
-                dir.join("tools").join("qemu").join(qemu_name),
-            ] {
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    let data_candidate = data_root.join("tools").join("qemu").join(qemu_name);
-    if data_candidate.is_file() {
-        return Some(data_candidate);
-    }
-    if cfg!(target_os = "windows") {
-        for win_path in [
-            r"C:\Program Files\qemu\qemu-system-x86_64.exe",
-            r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
-        ] {
-            let p = PathBuf::from(win_path);
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    find_qemu_binary_in(data_root, &discover_sdk_roots())
 }
 
 pub fn which_in_path_pub(name: &str) -> Option<PathBuf> {
@@ -181,6 +152,7 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         TargetOs::Windows => if accel_ready { "WHPX ready" } else { "WHPX missing" },
     };
     let qemu_ready = find_qemu_binary(&paths.data_root).is_some();
+    let image_ready = find_base_image(paths).is_some();
     let adb_path = find_adb_binary(None).ok();
     let adb_ready = adb_path.is_some();
     let flutter_ready = find_flutter_binary(None).is_ok();
@@ -198,11 +170,39 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         (false, true) => "scrcpy OK  ffmpeg missing".to_string(),
         (false, false) => "install ffmpeg + scrcpy".to_string(),
     };
+    let (vm_state_label, setup_hint) = match (accel_ready, qemu_ready, image_ready) {
+        (false, _, _) => (
+            "WHPX/KVM disabled".to_string(),
+            "Enable WHPX (Win) or KVM (Linux)".to_string(),
+        ),
+        (true, false, false) => (
+            "Need QEMU + Android image".to_string(),
+            "Click Auto Setup to install tools".to_string(),
+        ),
+        (true, false, true) => (
+            "Need QEMU binary".to_string(),
+            "Click Auto Setup to install QEMU".to_string(),
+        ),
+        (true, true, false) => (
+            "Need Android 13 image".to_string(),
+            "Install system.img via SDK/setup".to_string(),
+        ),
+        (true, true, true) if free_ram < 1536 => (
+            format!("Low free RAM ({free_ram} MB)"),
+            "Close apps so >=1536 MB is free".to_string(),
+        ),
+        (true, true, true) => (
+            "Ready to boot Android VM".to_string(),
+            "Click Start VM for Flutter devices".to_string(),
+        ),
+    };
 
     ViewerStatusInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         accel_ready,
         qemu_ready,
+        image_ready,
+        vm_running: false,
         adb_ready,
         ffmpeg_ready,
         scrcpy_ready,
@@ -213,14 +213,16 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         adb_label: format!(
             "127.0.0.1:{}  {}",
             cfg.adb_port,
-            if adb_ready { "adb ok" } else { "adb missing" }
+            if adb_ready { "not connected" } else { "adb missing" }
         ),
         flutter_label: if flutter_ready {
-            "flutter CLI detected".to_string()
+            "flutter CLI ready (VM stopped)".to_string()
         } else {
             "flutter CLI not installed".to_string()
         },
         stream_label,
+        vm_state_label,
+        setup_hint,
     }
 }
 
@@ -237,6 +239,9 @@ fn make_real_app_for(paths: &AppPaths) -> DroidLiteApp<QemuHeadlessBackend, OsCo
     .with_flutter_bin(flutter_bin);
     if let Some(qemu) = find_qemu_binary(&paths.data_root) {
         app = app.with_qemu_bin(qemu);
+    }
+    if let Some(img) = find_base_image(paths) {
+        app = app.with_base_image(img);
     }
     app
 }
@@ -328,7 +333,6 @@ pub fn run_from_env() -> i32 {
                 let status_bg = Arc::clone(&live_status);
                 let app_bg = Arc::clone(&auto_app);
                 let scrcpy_bg = Arc::clone(&_scrcpy_proc_holder);
-                let serial_bg = format!("127.0.0.1:{}", cfg.adb_port);
                 let has_stream_jar = find_scrcpy_server_jar(&paths.data_root).is_some();
                 if has_stream_jar {
                     active_stream = Some(Arc::new(ScrcpyStreamHandle::connect(
@@ -337,67 +341,7 @@ pub fn run_from_env() -> i32 {
                     )));
                 }
                 std::thread::spawn(move || {
-                    let Ok(adb_bin) = find_adb_binary(None) else {
-                        return;
-                    };
-                    let adb = AdbClient::new(adb_bin.clone(), OsCommandRunner);
-                    let _ = adb.start_server();
-                    let _ = droidlite_adb::cleanup_stale_adb_endpoints(&adb, cfg_bg.adb_port);
-
-                    let mut connected = adb
-                        .connect_with_retry(
-                            cfg_bg.adb_port,
-                            2,
-                            std::time::Duration::from_millis(300),
-                        )
-                        .ok()
-                        == Some(AdbDeviceState::Device);
-
-                    if !connected {
-                        let base_img = paths_bg.base_dir.join("system.img");
-                        let has_qemu = find_qemu_binary(&paths_bg.data_root).is_some();
-                        let probe = SystemHostProbe;
-                        let has_accel = match probe.target_os() {
-                            TargetOs::Linux => probe.has_kvm(),
-                            TargetOs::Windows => probe.has_whpx(),
-                        };
-                        if has_qemu && has_accel && base_img.is_file() {
-                            let mut instance = make_real_app_for(&paths_bg);
-                            if instance.start(&paths_bg, &cfg_bg, false, false, false).is_ok() {
-                                let _ = instance.prepare_flutter_session(&cfg_bg, &[]);
-                                connected = true;
-                                if let Ok(mut slot) = app_bg.lock() {
-                                    *slot = Some(instance);
-                                }
-                            }
-                        }
-                    }
-
-                    if connected {
-                        if let Ok(mut st) = status_bg.lock() {
-                            st.adb_ready = true;
-                            st.adb_label = format!("{serial_bg}  connected");
-                            st.flutter_label = "ready for flutter devices".to_string();
-                        }
-                        if let Some(jar_path) = find_scrcpy_server_jar(&paths_bg.data_root) {
-                            let display_cfg = DisplayConfig::for_flutter_smooth(
-                                serial_bg.clone(),
-                                cfg_bg.stream_port,
-                                jar_path,
-                            );
-                            if let Ok(session) = start_scrcpy_session(&adb, &display_cfg) {
-                                if let Ok(proc_h) = ScrcpyServerProcess::spawn(
-                                    &adb_bin,
-                                    &serial_bg,
-                                    &session.launch_args,
-                                ) {
-                                    if let Ok(mut slot) = scrcpy_bg.lock() {
-                                        *slot = Some(proc_h);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    try_connect_or_boot_vm(paths_bg, cfg_bg, status_bg, app_bg, scrcpy_bg, false);
                 });
             }
 
@@ -418,7 +362,7 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: active_stream,
-                live_status: if interactive { Some(live_status) } else { None },
+                live_status: if interactive { Some(Arc::clone(&live_status)) } else { None },
                 update_notification: if interactive {
                     Some(Arc::clone(&update_notification))
                 } else {
@@ -430,6 +374,11 @@ pub fn run_from_env() -> i32 {
             let note_on_click = Arc::clone(&update_notification);
             let info_on_click = Arc::clone(&pending_update);
             let serial_drop = format!("127.0.0.1:{}", cfg.adb_port);
+            let paths_setup = paths.clone();
+            let cfg_setup = cfg.clone();
+            let status_setup = Arc::clone(&live_status);
+            let app_setup = Arc::clone(&auto_app);
+            let scrcpy_setup = Arc::clone(&_scrcpy_proc_holder);
             let viewer_res = run_viewer_with_options(
                 display_cfg,
                 decoder,
@@ -440,6 +389,16 @@ pub fn run_from_env() -> i32 {
                             let client = AdbClient::new(adb_bin, OsCommandRunner);
                             let _ = client.install_apk(&serial_drop, Path::new(path));
                         }
+                    }
+                    ViewerEvent::RunSetupOrStart => {
+                        let p = paths_setup.clone();
+                        let c = cfg_setup.clone();
+                        let st = Arc::clone(&status_setup);
+                        let ap = Arc::clone(&app_setup);
+                        let sc = Arc::clone(&scrcpy_setup);
+                        std::thread::spawn(move || {
+                            try_connect_or_boot_vm(p, c, st, ap, sc, true);
+                        });
                     }
                     ViewerEvent::InstallUpdate => {
                         let maybe_info = info_on_click.lock().ok().and_then(|g| g.clone());
@@ -815,6 +774,158 @@ pub fn run_from_env() -> i32 {
                 Err(e) => {
                     eprintln!("error: update check failed for '{}': {e}", upd_cfg.repo);
                     1
+                }
+            }
+        }
+        Some(Command::Setup) => {
+            match run_auto_setup(&paths, &mut |msg| println!("[setup] {msg}")) {
+                Ok(summary) => {
+                    for note in summary.notes {
+                        println!(" - {note}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+fn try_connect_or_boot_vm(
+    paths: AppPaths,
+    mut cfg: InstanceConfig,
+    status_arc: Arc<Mutex<ViewerStatusInfo>>,
+    app_arc: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>>,
+    scrcpy_arc: Arc<Mutex<Option<ScrcpyServerProcess>>>,
+    run_setup_first: bool,
+) {
+    if run_setup_first {
+        if let Ok(mut st) = status_arc.lock() {
+            st.vm_state_label = "Running auto-setup...".to_string();
+        }
+        let status_prog = Arc::clone(&status_arc);
+        let res = run_auto_setup(&paths, &mut |msg| {
+            if let Ok(mut st) = status_prog.lock() {
+                st.vm_state_label = msg.to_string();
+            }
+        });
+        let probe = SystemHostProbe;
+        let refreshed = build_status_info(&paths, &cfg, &probe);
+        if let Ok(mut st) = status_arc.lock() {
+            *st = refreshed;
+            if let Ok(ref sum) = res {
+                if let Some(last) = sum.notes.last() {
+                    st.setup_hint = last.clone();
+                }
+            } else if let Err(ref e) = res {
+                st.vm_state_label = e.clone();
+            }
+        }
+    }
+
+    let Ok(adb_bin) = find_adb_binary(None) else {
+        if let Ok(mut st) = status_arc.lock() {
+            st.vm_state_label = "ADB not found (install Android SDK)".to_string();
+        }
+        return;
+    };
+
+    let serial = format!("127.0.0.1:{}", cfg.adb_port);
+    let adb = AdbClient::new(adb_bin.clone(), OsCommandRunner);
+    let _ = adb.start_server();
+    let _ = droidlite_adb::cleanup_stale_adb_endpoints(&adb, cfg.adb_port);
+
+    let mut connected_serial = adb
+        .list_devices()
+        .ok()
+        .and_then(|devs| {
+            devs.into_iter()
+                .find(|(_, state)| *state == AdbDeviceState::Device)
+                .map(|(s, _)| s)
+        });
+
+    if connected_serial.is_none()
+        && adb
+            .connect_with_retry(cfg.adb_port, 2, std::time::Duration::from_millis(250))
+            .ok()
+            == Some(AdbDeviceState::Device)
+    {
+        connected_serial = Some(serial.clone());
+    }
+
+    if connected_serial.is_none() {
+        let probe = SystemHostProbe;
+        let has_qemu = find_qemu_binary(&paths.data_root).is_some();
+        let has_img = find_base_image(&paths).is_some();
+        let has_accel = match probe.target_os() {
+            TargetOs::Linux => probe.has_kvm(),
+            TargetOs::Windows => probe.has_whpx(),
+        };
+        if !has_qemu || !has_img || !has_accel {
+            if let Ok(mut st) = status_arc.lock() {
+                st.qemu_ready = has_qemu;
+                st.image_ready = has_img;
+                st.accel_ready = has_accel;
+                st.vm_state_label = match (has_accel, has_qemu, has_img) {
+                    (false, _, _) => "Enable WHPX/KVM first".to_string(),
+                    (_, false, false) => "Need QEMU + Android image".to_string(),
+                    (_, false, true) => "Need QEMU binary".to_string(),
+                    (_, true, false) => "Need Android 13 image".to_string(),
+                    _ => "VM stopped".to_string(),
+                };
+            }
+            return;
+        }
+
+        // Auto-fit guest RAM on 8 GB laptops with ~1.4-2.0 GB free physical memory.
+        let free_ram = probe.free_ram_mb();
+        if free_ram < cfg.ram_mb as u64 + 512 && free_ram >= 1536 {
+            cfg.ram_mb = 1024;
+        }
+
+        if let Ok(mut st) = status_arc.lock() {
+            st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+        }
+        let mut instance = make_real_app_for(&paths);
+        match instance.start(&paths, &cfg, false, false, false) {
+            Ok(()) => {
+                let _ = instance.prepare_flutter_session(&cfg, &[]);
+                connected_serial = Some(serial.clone());
+                if let Ok(mut slot) = app_arc.lock() {
+                    *slot = Some(instance);
+                }
+            }
+            Err(e) => {
+                if let Ok(mut st) = status_arc.lock() {
+                    st.vm_state_label = format!("Boot err: {e}");
+                }
+                return;
+            }
+        }
+    }
+
+    if let Some(live_serial) = connected_serial {
+        if let Ok(mut st) = status_arc.lock() {
+            st.vm_running = true;
+            st.adb_ready = true;
+            st.adb_label = format!("{live_serial}  connected");
+            st.flutter_label = "ready in flutter devices".to_string();
+            st.vm_state_label = "Android VM live".to_string();
+            st.setup_hint = format!("flutter run -d {live_serial}");
+        }
+        if let Some(jar_path) = find_scrcpy_server_jar(&paths.data_root) {
+            let display_cfg =
+                DisplayConfig::for_flutter_smooth(live_serial.clone(), cfg.stream_port, jar_path);
+            if let Ok(session) = start_scrcpy_session(&adb, &display_cfg) {
+                if let Ok(proc_h) =
+                    ScrcpyServerProcess::spawn(&adb_bin, &live_serial, &session.launch_args)
+                {
+                    if let Ok(mut slot) = scrcpy_arc.lock() {
+                        *slot = Some(proc_h);
+                    }
                 }
             }
         }

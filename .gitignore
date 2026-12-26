@@ -23,6 +23,7 @@ capture/
 reference/
 investigation.cany/
 app/shots/
+attachments/
 
 # VM images & runtime logs
 *.qcow2

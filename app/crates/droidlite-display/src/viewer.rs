@@ -53,6 +53,7 @@ pub enum ViewerEvent {
     Control(ControlMessage),
     DropApk(PathBuf),
     InstallUpdate,
+    RunSetupOrStart,
     CloseRequested,
 }
 
@@ -61,6 +62,8 @@ pub struct ViewerStatusInfo {
     pub app_version: String,
     pub accel_ready: bool,
     pub qemu_ready: bool,
+    pub image_ready: bool,
+    pub vm_running: bool,
     pub adb_ready: bool,
     pub ffmpeg_ready: bool,
     pub scrcpy_ready: bool,
@@ -71,6 +74,8 @@ pub struct ViewerStatusInfo {
     pub adb_label: String,
     pub flutter_label: String,
     pub stream_label: String,
+    pub vm_state_label: String,
+    pub setup_hint: String,
 }
 
 impl Default for ViewerStatusInfo {
@@ -79,6 +84,8 @@ impl Default for ViewerStatusInfo {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             accel_ready: false,
             qemu_ready: false,
+            image_ready: false,
+            vm_running: false,
             adb_ready: false,
             ffmpeg_ready: false,
             scrcpy_ready: false,
@@ -86,10 +93,64 @@ impl Default for ViewerStatusInfo {
             host_resources_label: "RAM/disk standby".to_string(),
             instance_label: "default · 2 vCPU · 1536 MB".to_string(),
             display_gpu_label: "720x1280@320 · hardware3d".to_string(),
-            adb_label: "127.0.0.1:5555 · offline".to_string(),
+            adb_label: "127.0.0.1:5555 · not connected".to_string(),
             flutter_label: "flutter CLI optional".to_string(),
             stream_label: "60 FPS H.264 standby".to_string(),
+            vm_state_label: "Need QEMU + Android image".to_string(),
+            setup_hint: "Click Auto Setup to install missing tools".to_string(),
         }
+    }
+}
+
+pub fn viewport_rect(win_size: (u32, u32), guest_size: (u32, u32)) -> (i32, i32, i32, i32) {
+    let w = win_size.0 as i32;
+    let h = win_size.1 as i32;
+    let tb_h = TOOLBAR_HEIGHT_PX as i32;
+    let video_area_h = (h - tb_h).max(100);
+    let pad = 12;
+    let avail_w = (w - pad * 2).max(40) as f32;
+    let avail_h = (video_area_h - pad * 2).max(40) as f32;
+    let gw = guest_size.0.max(1) as f32;
+    let gh = guest_size.1.max(1) as f32;
+    let fit = (avail_w / gw).min(avail_h / gh);
+    let sw = (gw * fit).round() as i32;
+    let sh = (gh * fit).round() as i32;
+    let sx = (w - sw) / 2;
+    let sy = (video_area_h - sh) / 2;
+    (sx, sy, sw, sh)
+}
+
+pub fn action_button_rect(
+    win_size: (u32, u32),
+    guest_size: (u32, u32),
+    landscape: bool,
+) -> (i32, i32, i32, i32) {
+    let (sx, sy, sw, sh) = viewport_rect(win_size, guest_size);
+    let inner_x = sx + 16;
+    let inner_w = (sw - 32).max(100);
+    let drop_h = if landscape { 34 } else { 44 };
+    let drop_y = sy + sh - drop_h - if landscape { 10 } else { 30 };
+    let btn_h = 34;
+    let btn_y = drop_y - btn_h - 8;
+    (inner_x, btn_y, inner_w, btn_h)
+}
+
+pub fn hit_test_action_button(
+    win_pos: (f32, f32),
+    win_size: (u32, u32),
+    guest_size: (u32, u32),
+    visible: bool,
+) -> Option<bool> {
+    if !visible {
+        return None;
+    }
+    let landscape = guest_size.0 > guest_size.1;
+    let (bx, by, bw, bh) = action_button_rect(win_size, guest_size, landscape);
+    let (x, y) = win_pos;
+    if x >= bx as f32 && x <= (bx + bw) as f32 && y >= by as f32 && y <= (by + bh) as f32 {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -429,6 +490,16 @@ pub fn run_viewer_with_options(
                                 }
                             }
                             on_event(ev);
+                        } else if current_live_frame.is_none()
+                            && hit_test_action_button(
+                                cursor_pos,
+                                win_size,
+                                guest_size,
+                                !status.vm_running,
+                            ) == Some(true)
+                        {
+                            toast = Some("RUNNING AUTO-SETUP / START...".to_string());
+                            on_event(ViewerEvent::RunSetupOrStart);
                         } else if let Some((gx, gy)) =
                             map_pointer_to_guest(cursor_pos, win_size, guest_size)
                         {

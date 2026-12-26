@@ -6,7 +6,10 @@ use winit::window::Window;
 
 use crate::decoder::VideoFrame;
 use crate::stream::StreamState;
-use crate::viewer::{ToolbarButton, UpdateNotification, ViewerStatusInfo, TOOLBAR_HEIGHT_PX};
+use crate::viewer::{
+    action_button_rect, viewport_rect, ToolbarButton, UpdateNotification, ViewerStatusInfo,
+    TOOLBAR_HEIGHT_PX,
+};
 use crate::DisplayError;
 
 #[derive(Clone, Copy)]
@@ -299,21 +302,11 @@ pub fn render_ui_frame(
     let w = canvas.width as i32;
     let h = canvas.height as i32;
     let tb_h = TOOLBAR_HEIGHT_PX as i32;
-    let video_area_h = (h - tb_h).max(100);
 
     canvas.fill(BG_WINDOW);
 
-    // Compute fitted phone viewport rectangle preserving guest aspect ratio.
-    let pad = 12;
-    let avail_w = (w - pad * 2).max(40) as f32;
-    let avail_h = (video_area_h - pad * 2).max(40) as f32;
-    let gw = guest_size.0.max(1) as f32;
-    let gh = guest_size.1.max(1) as f32;
-    let fit = (avail_w / gw).min(avail_h / gh);
-    let sw = (gw * fit).round() as i32;
-    let sh = (gh * fit).round() as i32;
-    let sx = (w - sw) / 2;
-    let sy = (video_area_h - sh) / 2;
+    // Compute fitted phone viewport rectangle matching viewer hit-testing exactly.
+    let (sx, sy, sw, sh) = viewport_rect((canvas.width, canvas.height), guest_size);
 
     // Phone bezel & subtle glow border.
     canvas.fill_rounded_rect(sx - 4, sy - 4, sw + 8, sh + 8, 16, BG_BEZEL);
@@ -395,14 +388,24 @@ pub fn render_ui_frame(
         TEXT_MUTED,
     );
 
-    // Animated pulse pill showing active viewer loop.
+    // Animated pulse pill showing real VM readiness (never misleading green when VM isn't running).
     let pulse_on = (frame_idx / 24) % 2 == 0;
-    let pill_color = if status.accel_ready {
-        if pulse_on { ACCENT_MINT } else { Color::rgb(34, 155, 114) }
+    let (pill_text, pill_color) = if status.vm_running {
+        (
+            "VM LIVE",
+            if pulse_on { ACCENT_MINT } else { Color::rgb(34, 155, 114) },
+        )
+    } else if status.accel_ready && status.qemu_ready && status.image_ready {
+        (
+            "READY",
+            if pulse_on { ACCENT_CYAN } else { Color::rgb(35, 130, 185) },
+        )
     } else {
-        if pulse_on { ACCENT_AMBER } else { Color::rgb(185, 140, 24) }
+        (
+            "SETUP NEEDED",
+            if pulse_on { ACCENT_AMBER } else { Color::rgb(185, 140, 24) },
+        )
     };
-    let pill_text = if status.accel_ready { "ACCEL OK" } else { "STANDBY" };
     let pill_w = Canvas::text_width(pill_text, 1) + 22;
     let pill_x = inner_x + inner_w - pill_w;
     if pill_x > title_x + 110 {
@@ -411,13 +414,19 @@ pub fn render_ui_frame(
         canvas.draw_text(pill_x + 16, cy + 14, pill_text, 1, TEXT_PRIMARY);
     }
 
-    cy += emblem_size + if landscape { 14 } else { 22 };
+    cy += emblem_size + if landscape { 14 } else { 18 };
 
-    // Hero status subtitle line.
+    // Hero divider line.
     canvas.fill_rect(inner_x, cy, inner_w, 1, BORDER_SUBTLE);
-    cy += if landscape { 10 } else { 14 };
+    cy += if landscape { 8 } else { 12 };
 
-    // 4 telemetry/config cards (1 column in portrait, 2x2 grid in landscape).
+    let vm_engine_line = format!(
+        "QEMU {}   IMAGE {}",
+        if status.qemu_ready { "OK" } else { "MISSING" },
+        if status.image_ready { "OK" } else { "MISSING" },
+    );
+
+    // 4 telemetry/readiness cards (1 column in portrait, 2x2 grid in landscape).
     let cards: [(&str, &str, &str, Color); 4] = [
         (
             "HYPERVISOR & HOST",
@@ -426,24 +435,32 @@ pub fn render_ui_frame(
             if status.accel_ready { ACCENT_MINT } else { ACCENT_AMBER },
         ),
         (
-            "INSTANCE PROFILE",
-            &status.instance_label,
+            "VM ENGINE & IMAGE",
+            &vm_engine_line,
             &status.display_gpu_label,
-            ACCENT_CYAN,
+            if status.qemu_ready && status.image_ready {
+                ACCENT_MINT
+            } else {
+                ACCENT_ROSE
+            },
         ),
         (
             "ADB & FLUTTER BRIDGE",
             &status.adb_label,
             &status.flutter_label,
-            if status.adb_ready { ACCENT_MINT } else { ACCENT_AMBER },
+            if status.vm_running && status.adb_ready {
+                ACCENT_MINT
+            } else {
+                ACCENT_AMBER
+            },
         ),
         (
-            "STREAM & DECODER",
+            "STREAM & VM STATUS",
             &status.stream_label,
-            "virt_wifi NAT 10.0.2.2  4GB",
-            if status.ffmpeg_ready && status.scrcpy_ready {
+            &status.vm_state_label,
+            if status.vm_running {
                 ACCENT_MINT
-            } else if status.ffmpeg_ready {
+            } else if status.ffmpeg_ready && status.scrcpy_ready {
                 ACCENT_CYAN
             } else {
                 ACCENT_AMBER
@@ -451,10 +468,15 @@ pub fn render_ui_frame(
         ),
     ];
 
+    let (btn_x, btn_y, btn_w, btn_h) =
+        action_button_rect((canvas.width, canvas.height), guest_size, landscape);
+    let drop_h = if landscape { 34 } else { 44 };
+    let drop_y = sy + sh - drop_h - if landscape { 10 } else { 30 };
+
     if landscape {
-        let gap = 10;
+        let gap = 8;
         let card_w = (inner_w - gap) / 2;
-        let card_h = ((sy + sh - cy - 58) / 2).clamp(48, 86);
+        let card_h = ((btn_y - cy - 16) / 2).clamp(44, 78);
         for (idx, (kicker, line1, line2, dot)) in cards.iter().enumerate() {
             let col = (idx % 2) as i32;
             let row = (idx / 2) as i32;
@@ -462,10 +484,10 @@ pub fn render_ui_frame(
             let ry = cy + row * (card_h + gap);
             draw_info_card(canvas, cx, ry, card_w, card_h, kicker, line1, line2, *dot, idx % 2 == 0);
         }
-        cy += card_h * 2 + gap + 10;
     } else {
-        let gap = 10;
-        let card_h = ((sy + sh - cy - 120) / 4).clamp(58, 92);
+        let gap = 8;
+        let max_cards_h = (btn_y - cy - 12 - gap * 3).max(200);
+        let card_h = (max_cards_h / 4).clamp(54, 86);
         for (idx, (kicker, line1, line2, dot)) in cards.iter().enumerate() {
             draw_info_card(
                 canvas,
@@ -483,9 +505,28 @@ pub fn render_ui_frame(
         }
     }
 
+    // Primary interactive button: Auto-Setup missing tools or Start Android VM.
+    if !status.vm_running {
+        let all_vm_ready = status.qemu_ready && status.image_ready;
+        let btn_bg = if all_vm_ready { ACCENT_MINT } else { ACCENT_AMBER };
+        let btn_text = if all_vm_ready {
+            "START ANDROID VM"
+        } else {
+            "AUTO SETUP MISSING TOOLS"
+        };
+        canvas.fill_rounded_rect(btn_x, btn_y, btn_w, btn_h, 8, btn_bg);
+        let bw_txt = Canvas::text_width(btn_text, 1);
+        canvas.draw_text_clipped(
+            btn_x + ((btn_w - bw_txt) / 2).max(8),
+            btn_y + (btn_h / 2) - 4,
+            btn_w - 16,
+            btn_text,
+            1,
+            BG_STATUS_BAR,
+        );
+    }
+
     // APK Drop Zone banner.
-    let drop_h = if landscape { 36 } else { 52 };
-    let drop_y = cy.min(sy + sh - drop_h - 16);
     canvas.fill_rounded_rect(inner_x, drop_y, inner_w, drop_h, 10, Color::rgb(17, 29, 41));
     canvas.stroke_rounded_rect(inner_x, drop_y, inner_w, drop_h, 10, 1, BORDER_ACCENT);
     let drop_msg = "DROP .APK FILE TO INSTALL";
@@ -501,17 +542,17 @@ pub fn render_ui_frame(
 
     // Optional toast notification at bottom of guest screen.
     if let Some(msg) = toast {
-        let toast_h = 26;
-        let toast_y = sy + sh - toast_h - 10;
+        let toast_h = 24;
+        let toast_y = sy + sh - toast_h - 4;
         canvas.fill_rounded_rect(inner_x, toast_y, inner_w, toast_h, 8, Color::rgb(14, 42, 36));
         canvas.stroke_rounded_rect(inner_x, toast_y, inner_w, toast_h, 8, 1, ACCENT_MINT);
-        canvas.draw_text_clipped(inner_x + 10, toast_y + 9, inner_w - 20, msg, 1, TEXT_PRIMARY);
+        canvas.draw_text_clipped(inner_x + 10, toast_y + 8, inner_w - 20, msg, 1, TEXT_PRIMARY);
     } else if !landscape {
-        let foot = "QEMU WHPX/KVM · scrcpy-server";
+        let foot = &status.setup_hint;
         let fw = Canvas::text_width(foot, 1);
         canvas.draw_text_clipped(
             sx + ((sw - fw) / 2).max(8),
-            sy + sh - 22,
+            sy + sh - 18,
             sw - 16,
             foot,
             1,
@@ -524,11 +565,6 @@ pub fn render_ui_frame(
 
     // Bottom minimal 48px chrome toolbar (Back, Home, Recents, Rotate).
     draw_bottom_toolbar(canvas, w, h, tb_h, hovered_btn, active_btn);
-
-    // Subtle warning dot when QEMU binary is absent.
-    if !status.qemu_ready && w >= 120 {
-        canvas.fill_circle(10, 10, 3, ACCENT_ROSE);
-    }
 }
 
 fn draw_update_banner(canvas: &mut Canvas, w: i32, note: &UpdateNotification) {

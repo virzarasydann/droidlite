@@ -633,3 +633,222 @@ fn parse_raw_screencap_parses_12_and_16_byte_android_headers() {
     assert_eq!((f2.width, f2.height), (2, 2));
     assert_eq!(&f2.rgba[0..4], &[40, 200, 120, 255]);
 }
+
+#[test]
+fn single_static_h264_keyframe_delivers_frame_without_more_packets() {
+    let Some(ffmpeg) = find_ffmpeg_binary() else {
+        return;
+    };
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let gen = Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#20c880:s=160x120:r=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(gen.status.success(), "ffmpeg single-frame encode failed");
+    assert!(!gen.stdout.is_empty(), "empty single-frame h264 bitstream");
+    let h264_bytes = gen.stdout;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let keep_open = Arc::new(AtomicBool::new(true));
+    let keep_open_srv = Arc::clone(&keep_open);
+
+    let server = thread::spawn(move || {
+        let (mut video, _) = listener.accept().unwrap();
+        let _ = video.set_nodelay(true);
+        let (_ctrl, _) = listener.accept().unwrap();
+
+        video.write_all(&[0u8]).unwrap();
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        video.write_all(&dev_name).unwrap();
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        video.write_all(&hdr).unwrap();
+
+        // Send ONLY ONE single IDR keyframe packet, then hold the socket open and idle.
+        let mut pkt = [0u8; 12];
+        pkt[8..12].copy_from_slice(&(h264_bytes.len() as u32).to_be_bytes());
+        video.write_all(&pkt).unwrap();
+        video.write_all(&h264_bytes).unwrap();
+        video.flush().unwrap();
+
+        let hold_until = Instant::now() + Duration::from_secs(3);
+        while keep_open_srv.load(Ordering::Relaxed) && Instant::now() < hold_until {
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let mut got_frame = None;
+    while Instant::now() < deadline {
+        if let Some((_seq, frame)) = stream.take_if_newer(0) {
+            got_frame = Some(frame);
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let frame = got_frame.expect("single static H.264 IDR packet must decode without more packets");
+    assert_eq!((frame.width, frame.height), (160, 120));
+    assert!(stream.is_h264_live(), "h264_live must be true after decoding H.264 frame");
+
+    keep_open.store(false, Ordering::Relaxed);
+    stream.stop();
+    let _ = server.join();
+}
+
+#[test]
+fn external_fallback_never_overrides_live_h264_and_computes_real_fps() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // Part 1: external fallback frames do not set h264_live and report real FPS (not hardcoded 1.0).
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+    let ext_frame = VideoFrame {
+        width: 2,
+        height: 2,
+        rgba: vec![255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255],
+    };
+    stream.push_external_frame(ext_frame.clone(), "adb-live");
+    assert!(!stream.is_h264_live(), "external fallback must not set h264_live");
+    match stream.state() {
+        StreamState::Live { fps, decoder, .. } => {
+            assert_eq!(decoder, "adb-live");
+            assert_eq!(fps, 0.0, "first external frame must not hardcode 1.0 FPS");
+        }
+        other => panic!("expected Live state, got {other:?}"),
+    }
+    thread::sleep(Duration::from_millis(520));
+    stream.push_external_frame(ext_frame.clone(), "adb-live");
+    match stream.state() {
+        StreamState::Live { fps, decoder, .. } => {
+            assert_eq!(decoder, "adb-live");
+            assert!(fps > 2.0, "expected real rolling FPS > 2.0, got {fps}");
+        }
+        other => panic!("expected Live state, got {other:?}"),
+    }
+    stream.stop();
+    drop(stream);
+
+    // Part 2: once real H.264 is live, push_external_frame must be ignored.
+    let Some(ffmpeg) = find_ffmpeg_binary() else {
+        return;
+    };
+    let gen = std::process::Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#20c880:s=160x120:r=30",
+            "-frames:v",
+            "1",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(gen.status.success());
+    let h264_bytes = gen.stdout;
+
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let keep_open = Arc::new(AtomicBool::new(true));
+    let keep_open_srv = Arc::clone(&keep_open);
+    let server = thread::spawn(move || {
+        let (mut video, _) = listener2.accept().unwrap();
+        let (_ctrl, _) = listener2.accept().unwrap();
+        video.write_all(&[0u8]).unwrap();
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        video.write_all(&dev_name).unwrap();
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        video.write_all(&hdr).unwrap();
+        let mut pkt = [0u8; 12];
+        pkt[8..12].copy_from_slice(&(h264_bytes.len() as u32).to_be_bytes());
+        video.write_all(&pkt).unwrap();
+        video.write_all(&h264_bytes).unwrap();
+        video.flush().unwrap();
+        let hold_until = Instant::now() + Duration::from_secs(3);
+        while keep_open_srv.load(Ordering::Relaxed) && Instant::now() < hold_until {
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port2,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline && !stream.is_h264_live() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(stream.is_h264_live());
+    let (seq_before, _, _) = stream.snapshot();
+    stream.push_external_frame(ext_frame, "adb-live");
+    let (seq_after, frame_after, st_after) = stream.snapshot();
+    assert_eq!(seq_after, seq_before, "fallback must not advance seq once H.264 is live");
+    assert_eq!(frame_after.unwrap().width, 160);
+    match st_after {
+        StreamState::Live { decoder, .. } => assert_ne!(decoder, "adb-live"),
+        other => panic!("expected Live H.264 state, got {other:?}"),
+    }
+    keep_open.store(false, Ordering::Relaxed);
+    stream.stop();
+    let _ = server.join();
+}

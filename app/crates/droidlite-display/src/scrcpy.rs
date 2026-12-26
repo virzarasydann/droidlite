@@ -36,9 +36,9 @@ impl DisplayConfig {
         Self {
             serial,
             stream_port,
-            max_size: 1280,
-            bit_rate: 6_000_000,
-            max_fps: 60,
+            max_size: 960,
+            bit_rate: 2_500_000,
+            max_fps: 30,
             server_jar,
         }
     }
@@ -73,6 +73,8 @@ pub fn build_scrcpy_launch_args(cfg: &DisplayConfig) -> Vec<String> {
         format!("max_size={}", cfg.max_size),
         format!("video_bit_rate={}", cfg.bit_rate),
         format!("max_fps={}", cfg.max_fps),
+        "cleanup=false".to_string(),
+        "power_off_on_close=false".to_string(),
     ]
 }
 
@@ -122,6 +124,11 @@ impl ScrcpyServerProcess {
     ) -> Result<Self, DisplayError> {
         use std::io::{BufRead, BufReader};
         let mut cmd = Command::new(adb_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.arg("-s")
             .arg(serial)
             .arg("shell")

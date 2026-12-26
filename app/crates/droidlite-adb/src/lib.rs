@@ -36,7 +36,13 @@ pub struct OsCommandRunner;
 
 impl CommandRunner for OsCommandRunner {
     fn run(&self, program: &Path, args: &[OsString]) -> Result<CommandOutput, AdbError> {
-        let output = Command::new(program).args(args).output().map_err(|e| {
+        let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let output = cmd.args(args).output().map_err(|e| {
             AdbError::CommandFailed(format!("Failed to execute {}: {e}", program.display()))
         })?;
         Ok(CommandOutput {

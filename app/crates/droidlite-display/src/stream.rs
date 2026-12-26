@@ -12,6 +12,7 @@ use crate::DisplayError;
 
 const MAX_PACKET_SIZE: usize = 32 * 1024 * 1024;
 const SCRCPY_PACKET_FLAG_CONFIG: u64 = 1u64 << 63;
+const H264_AUD_NAL: [u8; 6] = [0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamState {
@@ -34,35 +35,60 @@ pub type DecoderFactory = Box<dyn Fn(u32, u32) -> DecoderChain + Send>;
 
 pub struct ScrcpyStreamHandle {
     running: Arc<AtomicBool>,
+    h264_live: Arc<AtomicBool>,
     frame_seq: Arc<AtomicU64>,
     latest_frame: Arc<Mutex<Option<VideoFrame>>>,
     state: Arc<Mutex<StreamState>>,
     control_tx: Arc<Mutex<Option<TcpStream>>>,
+    ext_fps: Arc<Mutex<(Instant, u32, f32)>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ScrcpyStreamHandle {
     pub fn connect(port: u16, decoder_factory: DecoderFactory) -> Self {
+        Self::connect_with_logs(port, decoder_factory, |_| {})
+    }
+
+    pub fn connect_with_logs(
+        port: u16,
+        decoder_factory: DecoderFactory,
+        on_log: impl Fn(String) + Send + Sync + 'static,
+    ) -> Self {
         let running = Arc::new(AtomicBool::new(true));
+        let h264_live = Arc::new(AtomicBool::new(false));
         let frame_seq = Arc::new(AtomicU64::new(0));
         let latest_frame = Arc::new(Mutex::new(None));
         let state = Arc::new(Mutex::new(StreamState::Connecting));
         let control_tx = Arc::new(Mutex::new(None));
+        let ext_fps = Arc::new(Mutex::new((Instant::now(), 0u32, 0.0f32)));
 
         let r = Arc::clone(&running);
+        let h264 = Arc::clone(&h264_live);
         let seq = Arc::clone(&frame_seq);
         let latest = Arc::clone(&latest_frame);
         let st = Arc::clone(&state);
         let ctrl = Arc::clone(&control_tx);
+        let log_cb: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_log);
 
         let worker = thread::spawn(move || {
             let mut attempt: u32 = 0;
             while r.load(Ordering::Relaxed) {
-                match run_stream_session(port, &decoder_factory, &r, &seq, &latest, &st, &ctrl) {
+                match run_stream_session(
+                    port,
+                    &decoder_factory,
+                    &r,
+                    &h264,
+                    &seq,
+                    &latest,
+                    &st,
+                    &ctrl,
+                    &log_cb,
+                ) {
                     Ok(()) => {
                         attempt = 0;
                     }
                     Err(reason) => {
+                        h264.store(false, Ordering::Release);
                         if let Ok(mut guard) = ctrl.lock() {
                             *guard = None;
                         }
@@ -70,13 +96,20 @@ impl ScrcpyStreamHandle {
                             break;
                         }
                         attempt = attempt.saturating_add(1);
+                        if attempt == 1 || attempt % 5 == 0 {
+                            log_cb(format!("[STREAM] RECONNECT #{attempt}: {reason}"));
+                        }
                         if let Ok(mut guard) = st.lock() {
                             *guard = StreamState::Reconnecting { attempt, reason };
                         }
-                        let backoff_ms = (250u64.saturating_mul(u64::from(attempt.min(8)))).min(2000);
+                        let backoff_ms = if attempt <= 6 {
+                            150
+                        } else {
+                            (250u64.saturating_mul(u64::from(attempt.min(8)))).min(2000)
+                        };
                         let deadline = Instant::now() + Duration::from_millis(backoff_ms);
                         while r.load(Ordering::Relaxed) && Instant::now() < deadline {
-                            thread::sleep(Duration::from_millis(50));
+                            thread::sleep(Duration::from_millis(30));
                         }
                     }
                 }
@@ -85,10 +118,12 @@ impl ScrcpyStreamHandle {
 
         Self {
             running,
+            h264_live,
             frame_seq,
             latest_frame,
             state,
             control_tx,
+            ext_fps,
             worker: Mutex::new(Some(worker)),
         }
     }
@@ -148,23 +183,39 @@ impl ScrcpyStreamHandle {
         self.frame_seq.load(Ordering::Acquire) > 0
     }
 
+    pub fn is_h264_live(&self) -> bool {
+        self.h264_live.load(Ordering::Acquire)
+    }
+
     pub fn push_external_frame(&self, frame: VideoFrame, source: &str) {
+        if self.h264_live.load(Ordering::Acquire) {
+            return;
+        }
         let fw = frame.width;
         let fh = frame.height;
         if let Ok(mut slot) = self.latest_frame.lock() {
             *slot = Some(frame);
         }
         self.frame_seq.fetch_add(1, Ordering::Release);
+        let computed_fps = if let Ok(mut tracker) = self.ext_fps.lock() {
+            tracker.1 = tracker.1.saturating_add(1);
+            let elapsed = tracker.0.elapsed().as_secs_f32();
+            if elapsed >= 0.5 {
+                let fps = tracker.1 as f32 / elapsed;
+                tracker.0 = Instant::now();
+                tracker.1 = 0;
+                tracker.2 = fps;
+            }
+            tracker.2
+        } else {
+            0.0
+        };
         if let Ok(mut st) = self.state.lock() {
-            let prev_fps = match *st {
-                StreamState::Live { fps, .. } => fps,
-                _ => 0.0,
-            };
             *st = StreamState::Live {
                 device_name: source.to_string(),
                 width: fw,
                 height: fh,
-                fps: prev_fps.max(1.0),
+                fps: computed_fps,
                 decoder: source.to_string(),
             };
         }
@@ -195,14 +246,60 @@ impl Drop for ScrcpyStreamHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn publish_h264_frame(
+    frame: VideoFrame,
+    device_name: &str,
+    decoder_name: &str,
+    h264_live: &Arc<AtomicBool>,
+    frame_seq: &Arc<AtomicU64>,
+    latest_frame: &Arc<Mutex<Option<VideoFrame>>>,
+    state: &Arc<Mutex<StreamState>>,
+    fps_window_start: &mut Instant,
+    fps_frames: &mut u32,
+) {
+    let fw = frame.width;
+    let fh = frame.height;
+    let was_live = h264_live.swap(true, Ordering::AcqRel);
+    if let Ok(mut slot) = latest_frame.lock() {
+        *slot = Some(frame);
+    }
+    frame_seq.fetch_add(1, Ordering::Release);
+    *fps_frames += 1;
+    let elapsed = fps_window_start.elapsed().as_secs_f32();
+    if !was_live || elapsed >= 0.25 {
+        let fps = if elapsed > 0.001 && *fps_frames > 1 {
+            *fps_frames as f32 / elapsed
+        } else {
+            0.0
+        };
+        if elapsed >= 0.25 {
+            *fps_window_start = Instant::now();
+            *fps_frames = 0;
+        }
+        if let Ok(mut st) = state.lock() {
+            *st = StreamState::Live {
+                device_name: device_name.to_string(),
+                width: fw,
+                height: fh,
+                fps,
+                decoder: decoder_name.to_string(),
+            };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_stream_session(
     port: u16,
     decoder_factory: &DecoderFactory,
     running: &Arc<AtomicBool>,
+    h264_live: &Arc<AtomicBool>,
     frame_seq: &Arc<AtomicU64>,
     latest_frame: &Arc<Mutex<Option<VideoFrame>>>,
     state: &Arc<Mutex<StreamState>>,
     control_tx: &Arc<Mutex<Option<TcpStream>>>,
+    on_log: &Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<(), String> {
     let addr = ("127.0.0.1", port);
     // scrcpy-server v2.7 accepts BOTH video and control sockets BEFORE sending dummy byte,
@@ -233,6 +330,12 @@ fn run_stream_session(
     let header = parse_scrcpy_video_header(&header_buf).map_err(|e| e.to_string())?;
 
     let mut decoder = decoder_factory(header.width, header.height);
+    on_log(format!(
+        "[STREAM] H.264 LIVE {}x{} ({})",
+        header.width,
+        header.height,
+        decoder.active_name()
+    ));
     if let Ok(mut st) = state.lock() {
         *st = StreamState::Live {
             device_name: device_name.clone(),
@@ -243,23 +346,46 @@ fn run_stream_session(
         };
     }
 
-    let _ = video.set_read_timeout(Some(Duration::from_millis(500)));
+    // Short read timeout lets the loop drain async FFmpeg frames even when Android's screen is static.
+    let _ = video.set_read_timeout(Some(Duration::from_millis(16)));
 
-    let mut cached_config: Option<Vec<u8>> = None;
+    let mut sps_pps_config: Option<Vec<u8>> = None;
+    let mut pipeline_primed = false;
     let mut fps_window_start = Instant::now();
     let mut fps_frames: u32 = 0;
     let mut pkt_hdr = [0u8; 12];
 
     while running.load(Ordering::Relaxed) {
-        match read_exact_loop(&mut video, &mut pkt_hdr, running) {
+        match read_exact_with_idle(&mut video, &mut pkt_hdr, running, || {
+            if let Ok(Some(frame)) = decoder.decode(&[]) {
+                publish_h264_frame(
+                    frame,
+                    &device_name,
+                    decoder.active_name(),
+                    h264_live,
+                    frame_seq,
+                    latest_frame,
+                    state,
+                    &mut fps_window_start,
+                    &mut fps_frames,
+                );
+            }
+        }) {
             Ok(()) => {}
             Err(e) => {
                 // Drain any frame the background decoder finished asynchronously before returning.
                 if let Ok(Some(frame)) = decoder.decode(&[]) {
-                    if let Ok(mut slot) = latest_frame.lock() {
-                        *slot = Some(frame);
-                    }
-                    frame_seq.fetch_add(1, Ordering::Release);
+                    publish_h264_frame(
+                        frame,
+                        &device_name,
+                        decoder.active_name(),
+                        h264_live,
+                        frame_seq,
+                        latest_frame,
+                        state,
+                        &mut fps_window_start,
+                        &mut fps_frames,
+                    );
                 }
                 return Err(format!("stream ended: {e}"));
             }
@@ -274,36 +400,58 @@ fn run_stream_session(
             .map_err(|e| format!("packet body: {e}"))?;
 
         if (pts_flags & SCRCPY_PACKET_FLAG_CONFIG) != 0 {
-            cached_config = Some(payload.clone());
+            sps_pps_config = Some(payload.clone());
             let _ = decoder.decode(&payload);
             continue;
         }
 
-        if let Some(cfg) = cached_config.take() {
-            let _ = decoder.decode(&cfg);
-        }
+        // Trailing AUD NAL forces FFmpeg's raw h264_parser to dispatch each frame immediately.
+        payload.extend_from_slice(&H264_AUD_NAL);
 
         if let Ok(Some(frame)) = decoder.decode(&payload) {
-            let fw = frame.width;
-            let fh = frame.height;
-            if let Ok(mut slot) = latest_frame.lock() {
-                *slot = Some(frame);
+            pipeline_primed = true;
+            publish_h264_frame(
+                frame,
+                &device_name,
+                decoder.active_name(),
+                h264_live,
+                frame_seq,
+                latest_frame,
+                state,
+                &mut fps_window_start,
+                &mut fps_frames,
+            );
+        } else if !pipeline_primed {
+            // Prime FFmpeg's initial raw h264 probe with 4 repeats of the identical first IDR unit
+            // so even a static Android screen renders right away without waiting for more frames.
+            pipeline_primed = true;
+            let mut prime_unit = Vec::with_capacity(
+                sps_pps_config.as_ref().map_or(0, Vec::len) + payload.len(),
+            );
+            if let Some(ref cfg) = sps_pps_config {
+                prime_unit.extend_from_slice(cfg);
             }
-            frame_seq.fetch_add(1, Ordering::Release);
-            fps_frames += 1;
-            let elapsed = fps_window_start.elapsed().as_secs_f32();
-            if elapsed >= 0.25 {
-                let fps = fps_frames as f32 / elapsed;
-                fps_window_start = Instant::now();
-                fps_frames = 0;
-                if let Ok(mut st) = state.lock() {
-                    *st = StreamState::Live {
-                        device_name: device_name.clone(),
-                        width: fw,
-                        height: fh,
-                        fps,
-                        decoder: decoder.active_name().to_string(),
-                    };
+            prime_unit.extend_from_slice(&payload);
+            for _ in 0..4 {
+                let _ = decoder.decode(&prime_unit);
+            }
+            for _ in 0..25 {
+                thread::sleep(Duration::from_millis(10));
+                if let Ok(Some(frame)) = decoder.decode(&[]) {
+                    publish_h264_frame(
+                        frame,
+                        &device_name,
+                        decoder.active_name(),
+                        h264_live,
+                        frame_seq,
+                        latest_frame,
+                        state,
+                        &mut fps_window_start,
+                        &mut fps_frames,
+                    );
+                    fps_window_start = Instant::now();
+                    fps_frames = 0;
+                    break;
                 }
             }
         }
@@ -312,10 +460,11 @@ fn run_stream_session(
     Ok(())
 }
 
-fn read_exact_loop(
+fn read_exact_with_idle(
     stream: &mut TcpStream,
     buf: &mut [u8],
     running: &Arc<AtomicBool>,
+    mut on_idle: impl FnMut(),
 ) -> Result<(), String> {
     let mut offset = 0;
     while offset < buf.len() {
@@ -329,12 +478,23 @@ fn read_exact_loop(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut =>
             {
+                if offset == 0 {
+                    on_idle();
+                }
                 continue;
             }
             Err(e) => return Err(e.to_string()),
         }
     }
     Ok(())
+}
+
+fn read_exact_loop(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    running: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    read_exact_with_idle(stream, buf, running, || {})
 }
 
 /// Parses Android's raw `adb exec-out screencap` binary output (12-byte legacy or 16-byte Android 10+ header).

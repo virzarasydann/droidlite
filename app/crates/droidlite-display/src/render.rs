@@ -315,15 +315,30 @@ pub fn render_ui_frame(
     if let Some(frame) = live_frame {
         blit_rgba_scaled(canvas, frame, sx, sy, sw, sh);
         // Subtle live FPS pill in top-right corner of the video frame.
-        let badge = match stream_state {
-            StreamState::Live { fps, .. } if *fps > 0.5 => format!("LIVE {:.0} FPS", fps),
-            _ => "LIVE".to_string(),
+        let (badge, dot_color) = match stream_state {
+            StreamState::Live { fps, decoder, .. } if decoder == "adb-live" => {
+                let lbl = if *fps > 0.5 {
+                    format!("FALLBACK {:.0} FPS", fps)
+                } else {
+                    "FALLBACK".to_string()
+                };
+                (lbl, ACCENT_AMBER)
+            }
+            StreamState::Live { fps, .. } => {
+                let lbl = if *fps > 0.5 {
+                    format!("LIVE {:.0} FPS", fps)
+                } else {
+                    "LIVE H.264".to_string()
+                };
+                (lbl, ACCENT_MINT)
+            }
+            _ => ("LIVE H.264".to_string(), ACCENT_MINT),
         };
         let bw = Canvas::text_width(&badge, 1) + 18;
         let bx = (sx + sw - bw - 8).max(sx + 6);
         let by = sy + 8;
         canvas.fill_rounded_rect(bx, by, bw, 18, 9, Color::rgba(10, 14, 21, 210));
-        canvas.fill_circle(bx + 8, by + 9, 3, ACCENT_MINT);
+        canvas.fill_circle(bx + 8, by + 9, 3, dot_color);
         canvas.draw_text(bx + 14, by + 6, &badge, 1, TEXT_PRIMARY);
 
         if let Some(msg) = toast {
@@ -761,18 +776,43 @@ fn blit_rgba_scaled(canvas: &mut Canvas, frame: &VideoFrame, dst_x: i32, dst_y: 
     let y_start = dst_y.max(0);
     let x_end = (dst_x + dst_w).min(cw as i32);
     let y_end = (dst_y + dst_h).min(ch as i32);
+    if x_start >= x_end || y_start >= y_end {
+        return;
+    }
+    let src = &frame.rgba[..expected];
+    let dst = &mut canvas.pixels;
+
+    if src_w == dst_w as usize && src_h == dst_h as usize && dst_x >= 0 && x_end <= cw as i32 {
+        let copy_len = (x_end - x_start) as usize * 4;
+        let sx_off = (x_start - dst_x) as usize * 4;
+        let dx_off = x_start as usize * 4;
+        for dy in y_start..y_end {
+            let src_row = (dy - dst_y) as usize * src_w * 4 + sx_off;
+            let dst_row = dy as usize * cw * 4 + dx_off;
+            dst[dst_row..dst_row + copy_len].copy_from_slice(&src[src_row..src_row + copy_len]);
+        }
+        return;
+    }
+
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let x_offsets: Vec<usize> = (x_start..x_end)
+        .map(|dx| (((dx - dst_x) as usize) * src_w / dw) * 4)
+        .collect();
+    let dx_start_byte = x_start as usize * 4;
+
     for dy in y_start..y_end {
-        let sy = (((dy - dst_y) as usize) * src_h) / (dst_h as usize);
+        let sy = ((dy - dst_y) as usize) * src_h / dh;
         let src_row = sy * src_w * 4;
-        let dst_row = (dy as usize) * cw * 4;
-        for dx in x_start..x_end {
-            let sx = (((dx - dst_x) as usize) * src_w) / (dst_w as usize);
-            let s_idx = src_row + sx * 4;
-            let d_idx = dst_row + (dx as usize) * 4;
-            canvas.pixels[d_idx] = frame.rgba[s_idx];
-            canvas.pixels[d_idx + 1] = frame.rgba[s_idx + 1];
-            canvas.pixels[d_idx + 2] = frame.rgba[s_idx + 2];
-            canvas.pixels[d_idx + 3] = 255;
+        let dst_row = (dy as usize) * cw * 4 + dx_start_byte;
+        let dst_slice = &mut dst[dst_row..dst_row + x_offsets.len() * 4];
+        for (i, &sx_off) in x_offsets.iter().enumerate() {
+            let s_idx = src_row + sx_off;
+            let d_idx = i * 4;
+            dst_slice[d_idx] = src[s_idx];
+            dst_slice[d_idx + 1] = src[s_idx + 1];
+            dst_slice[d_idx + 2] = src[s_idx + 2];
+            dst_slice[d_idx + 3] = 255;
         }
     }
 }

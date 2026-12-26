@@ -93,13 +93,18 @@ impl FfmpegPipeDecoder {
         }
 
         let mut cmd = Command::new(&self.ffmpeg_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.args(["-hide_banner", "-loglevel", "error"]);
         if self.use_hwaccel {
             cmd.args(["-hwaccel", "auto"]);
         }
         cmd.args([
             "-threads",
-            "2",
+            "1",
             "-fflags",
             "nobuffer",
             "-flags",

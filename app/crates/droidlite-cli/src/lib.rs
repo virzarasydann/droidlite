@@ -1196,9 +1196,9 @@ fn try_connect_or_boot_vm(
             return;
         }
 
-        // Auto-fit guest RAM on 8 GB laptops with ~1.4-2.0 GB free physical memory.
+        // Auto-fit guest RAM on laptops with tight free physical memory to avoid thrashing and ANRs.
         let free_ram = probe.free_ram_mb();
-        if free_ram < cfg.ram_mb as u64 + 512 && free_ram >= 1536 {
+        if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
             cfg.ram_mb = 1024;
             push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
         }
@@ -1343,15 +1343,9 @@ fn try_connect_or_boot_vm(
             st.push_log("[STREAM] ATTACHING LIVE DISPLAY...");
         }
 
-        // Launch scrcpy-server v2.7 (deadlock-free control handshake) dynamically into stream_slot.
-        let stream_handle = Arc::new(ScrcpyStreamHandle::connect(
-            cfg.stream_port,
-            Box::new(|w, h| build_default_decoder_chain(w, h)),
-        ));
-        if let Ok(mut slot) = stream_slot_arc.lock() {
-            *slot = Some(Arc::clone(&stream_handle));
-        }
-
+        // Launch scrcpy-server v2.7 (deadlock-free control handshake) FIRST, wait briefly
+        // for it to bind `localabstract:scrcpy`, and only then attach ScrcpyStreamHandle.
+        let mut scrcpy_started = false;
         if let Some(jar_path) = find_scrcpy_server_jar(&paths.data_root) {
             let display_cfg =
                 DisplayConfig::for_flutter_smooth(live_serial.clone(), cfg.stream_port, jar_path);
@@ -1372,6 +1366,7 @@ fn try_connect_or_boot_vm(
                             if let Ok(mut slot) = scrcpy_arc.lock() {
                                 *slot = Some(proc_h);
                             }
+                            scrcpy_started = true;
                             if let Ok(mut st) = status_arc.lock() {
                                 st.push_log("[OK] SCRCPY-SERVER STARTED");
                             }
@@ -1393,28 +1388,51 @@ fn try_connect_or_boot_vm(
             st.push_log("[WARN] SCRCPY JAR MISSING - USING FALLBACK");
         }
 
-        // Automatic live ADB screencap fallback: guarantees the Flutter app screen ALWAYS shows
-        // even if scrcpy-server H.264 fails or takes time on an emulator GPU/encoder.
+        if scrcpy_started {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+
+        let stream_log_arc = Arc::clone(&status_arc);
+        let stream_handle = Arc::new(ScrcpyStreamHandle::connect_with_logs(
+            cfg.stream_port,
+            Box::new(|w, h| build_default_decoder_chain(w, h)),
+            move |line| {
+                if let Ok(mut st) = stream_log_arc.lock() {
+                    st.push_log(line);
+                }
+            },
+        ));
+        if let Ok(mut slot) = stream_slot_arc.lock() {
+            *slot = Some(Arc::clone(&stream_handle));
+        }
+
+        // Gentle ADB screencap fallback: waits 8s for real H.264, yields immediately once H.264
+        // is live, and throttles to 350ms so SurfaceFlinger never starves into an ANR dialog.
         let adb_cap = adb_bin.clone();
         let serial_cap = live_serial.clone();
         let stream_cap = Arc::clone(&stream_handle);
         let status_cap = Arc::clone(&status_arc);
         std::thread::spawn(move || {
-            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
             while std::time::Instant::now() < wait_deadline {
-                if !stream_cap.is_running() || stream_cap.has_video_frames() {
+                if !stream_cap.is_running() || stream_cap.is_h264_live() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            if !stream_cap.is_running() || stream_cap.has_video_frames() {
+            if !stream_cap.is_running() || stream_cap.is_h264_live() {
                 return;
             }
             if let Ok(mut st) = status_cap.lock() {
                 st.push_log("[STREAM] LIVE ADB SCREENCAP FALLBACK ON");
             }
-            while stream_cap.is_running() {
+            while stream_cap.is_running() && !stream_cap.is_h264_live() {
                 let mut cmd = std::process::Command::new(&adb_cap);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
                 cmd.args(["-s", &serial_cap, "exec-out", "screencap"]);
                 if let Ok(out) = cmd.output() {
                     if out.status.success() {
@@ -1423,7 +1441,7 @@ fn try_connect_or_boot_vm(
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(60));
+                std::thread::sleep(std::time::Duration::from_millis(350));
             }
         });
     }
@@ -1468,6 +1486,7 @@ fn start_live_stream(
             return (None, None);
         }
     };
+    std::thread::sleep(std::time::Duration::from_millis(350));
     let handle = Arc::new(ScrcpyStreamHandle::connect(
         session.local_port,
         Box::new(|w, h| build_default_decoder_chain(w, h)),

@@ -22,7 +22,8 @@ pub use stream::{parse_raw_screencap, DecoderFactory, ScrcpyStreamHandle, Stream
 pub use viewer::{
     enable_accel_button_rect, hit_test_action_button, hit_test_enable_accel_button,
     hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest, run_viewer,
-    run_viewer_with_options, toolbar_button_event, validate_dropped_apk, SetupPhase,
+    run_viewer_with_options, should_redraw_frame, toolbar_button_event,
+    toolbar_button_release_event, validate_dropped_apk, SetupPhase,
     ToolbarButton, UpdateBannerAction, UpdateNotification, ViewerEvent, ViewerOptions,
     ViewerStatusInfo, TOOLBAR_HEIGHT_PX,
 };

@@ -64,6 +64,30 @@ pub fn apply_runtime_tuning<R: CommandRunner>(
     Ok(())
 }
 
+pub fn wait_for_system_ui_ready<R: CommandRunner>(
+    adb: &AdbClient<R>,
+    serial: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<bool, AdbError> {
+    let start = Instant::now();
+    loop {
+        if let Ok(out) = adb.shell(serial, &["getprop", "dev.bootcomplete"]) {
+            if out.trim() == "1" {
+                if let Ok(win) = adb.shell(serial, &["dumpsys", "window", "displays"]) {
+                    if win.contains("mCurrentFocus") || win.contains("Display:") {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        if start.elapsed() >= timeout {
+            return Ok(false);
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
 pub fn apply_flutter_performance_tuning<R: CommandRunner>(
     adb: &AdbClient<R>,
     serial: &str,
@@ -74,5 +98,18 @@ pub fn apply_flutter_performance_tuning<R: CommandRunner>(
         &["settings", "put", "global", "stay_on_while_plugged_in", "7"],
     )?;
     adb.shell(serial, &["setprop", "debug.hwui.renderer", "skiagl"])?;
+    // Best-effort optional settings: stripped AOSP images may omit verifier or ANR toggles.
+    let _ = adb.shell(
+        serial,
+        &["settings", "put", "global", "verifier_verify_adb_installs", "0"],
+    );
+    let _ = adb.shell(
+        serial,
+        &["settings", "put", "global", "package_verifier_enable", "0"],
+    );
+    let _ = adb.shell(
+        serial,
+        &["settings", "put", "secure", "anr_show_background", "0"],
+    );
     Ok(())
 }

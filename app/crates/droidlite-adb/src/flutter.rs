@@ -107,3 +107,14 @@ pub fn build_flutter_run_args(serial: &str, extra_args: &[String]) -> Vec<OsStri
     }
     args
 }
+
+pub fn build_flutter_emulator_run_args(serial: &str, extra_args: &[String]) -> Vec<OsString> {
+    let mut args = build_flutter_run_args(serial, extra_args);
+    let has_impeller_flag = extra_args
+        .iter()
+        .any(|a| a == "--enable-impeller" || a == "--no-enable-impeller");
+    if !has_impeller_flag {
+        args.push(OsString::from("--no-enable-impeller"));
+    }
+    args
+}

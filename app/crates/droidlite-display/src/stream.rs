@@ -146,10 +146,13 @@ impl ScrcpyStreamHandle {
         let Some(stream) = guard.as_mut() else {
             return Err(DisplayError::Io("Control stream not connected".to_string()));
         };
-        stream
-            .write_all(bytes)
-            .and_then(|_| stream.flush())
-            .map_err(|e| DisplayError::Io(format!("Failed sending control message: {e}")))
+        if let Err(e) = stream.write_all(bytes).and_then(|_| stream.flush()) {
+            *guard = None;
+            return Err(DisplayError::Io(format!(
+                "Failed sending control message: {e}"
+            )));
+        }
+        Ok(())
     }
 
     pub fn take_if_newer(&self, last_seq: u64) -> Option<(u64, VideoFrame)> {
@@ -185,6 +188,10 @@ impl ScrcpyStreamHandle {
 
     pub fn is_h264_live(&self) -> bool {
         self.h264_live.load(Ordering::Acquire)
+    }
+
+    pub fn is_control_connected(&self) -> bool {
+        self.control_tx.lock().ok().is_some_and(|g| g.is_some())
     }
 
     pub fn push_external_frame(&self, frame: VideoFrame, source: &str) {

@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{
-    apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_run_args,
-    cleanup_stale_adb_endpoints, find_adb_binary_in, find_adb_binary_with_sdk,
-    find_flutter_binary_in, setup_flutter_port_reverses, wait_for_boot_completed,
-    wait_for_flutter_device, AdbClient, AdbDeviceState, AdbError, CommandOutput, CommandRunner,
-    RuntimeTuningOptions,
+    apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_emulator_run_args,
+    build_flutter_run_args, cleanup_stale_adb_endpoints, find_adb_binary_in,
+    find_adb_binary_with_sdk, find_flutter_binary_in, setup_flutter_port_reverses,
+    wait_for_boot_completed, wait_for_flutter_device, wait_for_system_ui_ready, AdbClient,
+    AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
 };
 
 struct MockCommandRunner {
@@ -387,6 +387,143 @@ fn apply_flutter_performance_tuning_includes_stay_on_and_skiagl() {
     assert!(joined
         .iter()
         .any(|c| c.contains("setprop debug.hwui.renderer skiagl")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put global verifier_verify_adb_installs 0")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put global package_verifier_enable 0")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put secure anr_show_background 0")));
+}
+
+#[test]
+fn wait_for_system_ui_ready_polls_until_display_focus_and_degrades_gracefully_on_timeout() {
+    let ok_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok("WINDOW MANAGER DISPLAY CONTENTS\n  mCurrentFocus=Window{... com.android.launcher3}\n"),
+    ]);
+    let ok_client = AdbClient::new(PathBuf::from("adb"), ok_runner);
+    assert!(wait_for_system_ui_ready(
+        &ok_client,
+        "emulator-5554",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    let empty_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+    ]);
+    let empty_client = AdbClient::new(PathBuf::from("adb"), empty_runner);
+    assert!(!wait_for_system_ui_ready(
+        &empty_client,
+        "emulator-5554",
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    // Boot complete but dumpsys returns empty string (stripped image / not ready yet).
+    let blank_dumpsys_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok(""),
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok(""),
+    ]);
+    let blank_client = AdbClient::new(PathBuf::from("adb"), blank_dumpsys_runner);
+    assert!(!wait_for_system_ui_ready(
+        &blank_client,
+        "emulator-5554",
+        Duration::from_millis(15),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    // Boot complete but dumpsys fails with non-zero exit code.
+    let err_dumpsys_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "Can't find service: window".to_string(),
+        },
+        MockCommandRunner::ok("1\n"),
+        CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "Can't find service: window".to_string(),
+        },
+    ]);
+    let err_client = AdbClient::new(PathBuf::from("adb"), err_dumpsys_runner);
+    assert!(!wait_for_system_ui_ready(
+        &err_client,
+        "emulator-5554",
+        Duration::from_millis(15),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    // Boot complete and dumpsys contains "Display:" fallback without mCurrentFocus.
+    let display_only_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok("WINDOW MANAGER DISPLAY CONTENTS\n  Display: mDisplayId=0\n"),
+    ]);
+    let display_client = AdbClient::new(PathBuf::from("adb"), display_only_runner);
+    assert!(wait_for_system_ui_ready(
+        &display_client,
+        "emulator-5554",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+}
+
+#[test]
+fn apply_flutter_performance_tuning_ignores_optional_setting_failures() {
+    let fail = || CommandOutput {
+        status_code: 1,
+        stdout: String::new(),
+        stderr: "setting unavailable".to_string(),
+    };
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok(""), // window_animation_scale
+        MockCommandRunner::ok(""), // transition_animation_scale
+        MockCommandRunner::ok(""), // animator_duration_scale
+        MockCommandRunner::ok(""), // screen_off_timeout
+        MockCommandRunner::ok(""), // stay_on_while_plugged_in
+        MockCommandRunner::ok(""), // debug.hwui.renderer skiagl
+        fail(),                    // verifier_verify_adb_installs
+        fail(),                    // package_verifier_enable
+        fail(),                    // anr_show_background
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    apply_flutter_performance_tuning(&client, "emulator-5554").unwrap();
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls.len(), 9);
+}
+
+#[test]
+fn build_flutter_emulator_run_args_disables_impeller_unless_user_overrides() {
+    let default_args = build_flutter_emulator_run_args("emulator-5554", &[]);
+    assert!(default_args.contains(&OsString::from("--no-enable-impeller")));
+
+    let keep_impeller =
+        build_flutter_emulator_run_args("emulator-5554", &["--enable-impeller".to_string()]);
+    assert!(!keep_impeller.contains(&OsString::from("--no-enable-impeller")));
+    assert!(keep_impeller.contains(&OsString::from("--enable-impeller")));
+
+    let explicit_off =
+        build_flutter_emulator_run_args("emulator-5554", &["--no-enable-impeller".to_string()]);
+    assert_eq!(
+        explicit_off
+            .iter()
+            .filter(|a| *a == "--no-enable-impeller")
+            .count(),
+        1
+    );
 }
 
 #[test]

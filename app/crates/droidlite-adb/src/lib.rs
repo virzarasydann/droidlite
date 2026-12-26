@@ -4,12 +4,13 @@ pub mod tuning;
 
 pub use discovery::{find_adb_binary, find_adb_binary_in, find_adb_binary_with_sdk};
 pub use flutter::{
-    build_flutter_run_args, cleanup_stale_adb_endpoints, find_flutter_binary,
-    find_flutter_binary_in, setup_flutter_port_reverses, wait_for_flutter_device,
+    build_flutter_emulator_run_args, build_flutter_run_args, cleanup_stale_adb_endpoints,
+    find_flutter_binary, find_flutter_binary_in, setup_flutter_port_reverses,
+    wait_for_flutter_device,
 };
 pub use tuning::{
     apply_flutter_performance_tuning, apply_runtime_tuning, wait_for_boot_completed,
-    RuntimeTuningOptions,
+    wait_for_system_ui_ready, RuntimeTuningOptions,
 };
 
 use std::ffi::OsString;

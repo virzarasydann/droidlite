@@ -75,7 +75,7 @@ pub enum SetupPhase {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerStatusInfo {
     pub app_version: String,
     pub is_windows: bool,
@@ -368,6 +368,24 @@ pub fn toolbar_button_event(btn: ToolbarButton) -> ViewerEvent {
     }
 }
 
+pub fn toolbar_button_release_event(btn: ToolbarButton) -> Option<ViewerEvent> {
+    match btn {
+        ToolbarButton::Back => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: false,
+        })),
+        ToolbarButton::Home => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: false,
+        })),
+        ToolbarButton::Recents => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: false,
+        })),
+        ToolbarButton::Rotate => None,
+    }
+}
+
 pub fn map_pointer_to_guest(
     win_pos: (f32, f32),
     win_size: (u32, u32),
@@ -397,6 +415,16 @@ pub fn map_pointer_to_guest(
     let gx = (norm_x * guest_w as f32).round().min(guest_w as f32) as u32;
     let gy = (norm_y * guest_h as f32).round().min(guest_h as f32) as u32;
     Some((gx, gy))
+}
+
+pub fn should_redraw_frame(
+    capture_mode: bool,
+    dirty: bool,
+    has_new_video_frame: bool,
+    has_live_frame: bool,
+    is_setup_running: bool,
+) -> bool {
+    capture_mode || dirty || has_new_video_frame || (!has_live_frame && is_setup_running)
 }
 
 pub fn run_viewer(
@@ -461,6 +489,10 @@ pub fn run_viewer_with_options(
     let mut frame_idx: u64 = 0;
     let mut current_live_frame: Option<VideoFrame> = None;
     let mut last_frame_seq: u64 = 0;
+    let mut dirty = true;
+    let mut last_stream_state = StreamState::Standby;
+    let mut last_update_note = UpdateNotification::None;
+    let mut last_status = options.status.clone();
     let first_err: Arc<Mutex<Option<DisplayError>>> = Arc::new(Mutex::new(None));
     let first_err_cb = Arc::clone(&first_err);
     let screenshot_path = options.screenshot_path.clone();
@@ -488,6 +520,7 @@ pub fn run_viewer_with_options(
             WindowEvent::Resized(new_size) => {
                 renderer.resize(new_size.width, new_size.height);
                 canvas.resize(new_size.width, new_size.height);
+                dirty = true;
                 window.request_redraw();
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -497,7 +530,11 @@ pub fn run_viewer_with_options(
                 cursor_pos = (position.x as f32, position.y as f32);
                 let size = window.inner_size();
                 let win_size = (size.width, size.height);
-                hovered_btn = hit_test_toolbar(cursor_pos, win_size);
+                let new_hover = hit_test_toolbar(cursor_pos, win_size);
+                if new_hover != hovered_btn {
+                    hovered_btn = new_hover;
+                    dirty = true;
+                }
                 if pointer_down {
                     if let Some((gx, gy)) = map_pointer_to_guest(cursor_pos, win_size, guest_size) {
                         let msg = dispatch_control(
@@ -544,6 +581,7 @@ pub fn run_viewer_with_options(
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                dirty = true;
                 let size = window.inner_size();
                 let win_size = (size.width, size.height);
                 match state {
@@ -598,6 +636,14 @@ pub fn run_viewer_with_options(
                                 }
                             }
                             on_event(ev);
+                            if let Some(rel_ev) = toolbar_button_release_event(btn) {
+                                if let ViewerEvent::Control(ref msg) = rel_ev {
+                                    if let Some(stream) = &stream_opt {
+                                        let _ = stream.send_control(msg);
+                                    }
+                                }
+                                on_event(rel_ev);
+                            }
                         } else if current_live_frame.is_none()
                             && hit_test_enable_accel_button(
                                 cursor_pos,
@@ -667,9 +713,11 @@ pub fn run_viewer_with_options(
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } if key_ev.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                dirty = true;
+                let pressed = key_ev.state == ElementState::Pressed;
                 let ctrl = modifiers.control_key() || modifiers.super_key();
-                if ctrl {
+                if pressed && ctrl {
                     if let Key::Character(ref ch) = key_ev.logical_key {
                         if ch.eq_ignore_ascii_case("v") {
                             if let Some(clip) = get_host_clipboard() {
@@ -700,18 +748,18 @@ pub fn run_viewer_with_options(
                     _ => None,
                 };
                 if let Some((keycode, label)) = mapped_keycode {
-                    if matches!(keycode, 3 | 4) {
+                    if pressed && matches!(keycode, 3 | 4) {
                         toast = Some(format!("Key: {label}"));
                     }
                     let msg = dispatch_control(
                         ControlMessage::Keycode {
                             keycode,
-                            down: true,
+                            down: pressed,
                         },
                         &stream_opt,
                     );
                     on_event(ViewerEvent::Control(msg));
-                } else if !ctrl {
+                } else if pressed && !ctrl {
                     if let Some(txt) = key_ev.text.as_deref() {
                         if !txt.is_empty() && !txt.chars().all(|c| c.is_control()) {
                             if let Some(stream) = &stream_opt {
@@ -721,18 +769,21 @@ pub fn run_viewer_with_options(
                     }
                 }
             }
-            WindowEvent::DroppedFile(path) => match validate_dropped_apk(&path) {
-                Ok(valid) => {
-                    toast = Some(format!(
-                        "APK queued: {}",
-                        valid.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk")
-                    ));
-                    on_event(ViewerEvent::DropApk(valid));
+            WindowEvent::DroppedFile(path) => {
+                dirty = true;
+                match validate_dropped_apk(&path) {
+                    Ok(valid) => {
+                        toast = Some(format!(
+                            "APK queued: {}",
+                            valid.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk")
+                        ));
+                        on_event(ViewerEvent::DropApk(valid));
+                    }
+                    Err(e) => {
+                        toast = Some(format!("Rejected: {}", e));
+                    }
                 }
-                Err(e) => {
-                    toast = Some(format!("Rejected: {}", e));
-                }
-            },
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(ref live_arc) = live_status_opt {
                     if let Ok(guard) = live_arc.lock() {
@@ -752,17 +803,36 @@ pub fn run_viewer_with_options(
                     .as_ref()
                     .and_then(|n| n.lock().ok().map(|g| g.clone()))
                     .unwrap_or(UpdateNotification::None);
+                let mut has_new_video_frame = false;
                 let stream_state = if let Some(stream) = &stream_opt {
                     if let Some((seq, frame)) = stream.take_if_newer(last_frame_seq) {
                         last_frame_seq = seq;
                         guest_size = (frame.width.max(1), frame.height.max(1));
                         landscape = guest_size.0 > guest_size.1;
                         current_live_frame = Some(frame);
+                        has_new_video_frame = true;
                     }
                     stream.state()
                 } else {
                     StreamState::Standby
                 };
+
+                if stream_state != last_stream_state
+                    || update_note != last_update_note
+                    || status != last_status
+                {
+                    dirty = true;
+                }
+                let is_setup_running = matches!(status.setup_phase, SetupPhase::Running { .. });
+                if !should_redraw_frame(
+                    capture_mode,
+                    dirty,
+                    has_new_video_frame,
+                    current_live_frame.is_some(),
+                    is_setup_running,
+                ) {
+                    return;
+                }
 
                 render_ui_frame(
                     &mut canvas,
@@ -777,6 +847,10 @@ pub fn run_viewer_with_options(
                     &stream_state,
                     &update_note,
                 );
+                last_stream_state = stream_state;
+                last_update_note = update_note;
+                last_status = status.clone();
+                dirty = false;
                 if let Err(e) = renderer.render(&canvas) {
                     if let Ok(mut slot) = first_err_cb.lock() {
                         *slot = Some(e);

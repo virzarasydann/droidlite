@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
 use droidlite_cli::{
-    build_linux_kvm_enable_script, build_sdk_emulator_args, detect_sdk_image_info,
-    diagnose_linux_kvm, find_base_image_in, find_qemu_binary_in, is_android_sdk_internal_qemu,
+    build_flutter_run_stream_config, build_linux_kvm_enable_script, build_sdk_emulator_args,
+    compute_sdk_emulator_resources, detect_sdk_image_info, diagnose_linux_kvm, find_base_image_in,
+    find_qemu_binary_in, format_sdk_boot_failure_hint, is_android_sdk_internal_qemu,
     parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
-    SdkAvdSpec,
+    SdkAvdSpec, SdkGpuMode, SdkResourcePlan,
 };
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
@@ -335,6 +336,9 @@ fn prepare_flutter_session_applies_tuning_reverses_and_waits_for_flutter() {
             ok(""), // screen_off_timeout
             ok(""), // stay_on_while_plugged_in
             ok(""), // debug.hwui.renderer skiagl
+            ok(""), // verifier_verify_adb_installs 0
+            ok(""), // package_verifier_enable 0
+            ok(""), // anr_show_background 0
             ok(""), // reverse 3000
             ok(r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#),
         ])),
@@ -508,6 +512,8 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
         tag_id: info.tag_id,
         ram_mb: 1536,
         vcpus: 2,
+        vm_heap_mb: 384,
+        gpu_mode: SdkGpuMode::Host,
         width: 720,
         height: 1280,
         dpi: 320,
@@ -517,10 +523,99 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     let cfg = fs::read_to_string(avd_dir.join("config.ini")).unwrap();
     assert!(cfg.contains("PlayStore.enabled=false"));
     assert!(cfg.contains("image.sysdir.1=system-images/android-33/default/x86_64/"));
+    assert!(cfg.contains("vm.heapSize=384"));
+    assert!(cfg.contains("hw.gpu.mode=host"));
+    assert!(cfg.contains("hw.gps=no"));
+    assert!(cfg.contains("hw.sensors.proximity=no"));
+    assert!(cfg.contains("hw.sensors.orientation=no"));
+    assert!(cfg.contains("hw.sensors.magnetic_field=no"));
+    assert!(cfg.contains("hw.sensors.temperature=no"));
 
     let args = build_sdk_emulator_args(&spec);
     assert!(args.contains(&"-no-window".to_string()));
     assert!(args.contains(&"-no-boot-anim".to_string()));
+    assert!(args.contains(&"-no-snapshot-load".to_string()));
+    assert!(args.contains(&"-no-snapshot-save".to_string()));
+    assert!(args.contains(&"-no-metrics".to_string()));
     assert!(args.contains(&"-port".to_string()));
+    assert!(args.windows(2).any(|w| w == ["-gpu", "host"]));
+    assert!(args.windows(2).any(|w| w == ["-feature", "-Vulkan"]));
+    assert!(args.windows(2).any(|w| w == ["-camera-back", "none"]));
+    assert!(args.windows(2).any(|w| w == ["-camera-front", "none"]));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn compute_sdk_emulator_resources_scales_ram_heap_and_vcpus_without_crushing_aosp13() {
+    // Plenty of host RAM & cores: upgrades default 1536 MB / 2 vCPU to smooth AOSP 13 2048 MB / 4 vCPU.
+    let plenty: SdkResourcePlan = compute_sdk_emulator_resources(1536, 2, 6144, 8);
+    assert_eq!(plenty.ram_mb, 2048);
+    assert_eq!(plenty.vm_heap_mb, 384);
+    assert_eq!(plenty.vcpus, 4);
+    assert!(!plenty.low_ram_warning);
+
+    // Moderate free RAM (2400 MB) on 4-core host: keeps 1536 MB (never crushes to 1024 MB) & 3 vCPUs.
+    let moderate = compute_sdk_emulator_resources(1536, 2, 2400, 4);
+    assert_eq!(moderate.ram_mb, 1536);
+    assert_eq!(moderate.vm_heap_mb, 256);
+    assert_eq!(moderate.vcpus, 3);
+    assert!(!moderate.low_ram_warning);
+
+    // Tight host RAM (1800 MB): steps down to 1280 MB rather than 1024 MB.
+    let tight = compute_sdk_emulator_resources(1536, 2, 1800, 4);
+    assert_eq!(tight.ram_mb, 1280);
+    assert_eq!(tight.vm_heap_mb, 256);
+    assert!(!tight.low_ram_warning);
+
+    // Very low host RAM (1200 MB): clamps safely to 1024 MB and sets low_ram_warning.
+    let very_low = compute_sdk_emulator_resources(1536, 2, 1200, 2);
+    assert_eq!(very_low.ram_mb, 1024);
+    assert_eq!(very_low.vm_heap_mb, 192);
+    assert_eq!(very_low.vcpus, 2);
+    assert!(very_low.low_ram_warning);
+
+    // Explicit user config (> 1536 MB) respected within host headroom.
+    let custom = compute_sdk_emulator_resources(3072, 4, 8192, 8);
+    assert_eq!(custom.ram_mb, 3072);
+    assert_eq!(custom.vm_heap_mb, 384);
+    assert_eq!(custom.vcpus, 4);
+}
+
+#[test]
+fn sdk_gpu_mode_respects_env_override_and_falls_back_safely() {
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(None, GpuMode::Hardware3d),
+        SdkGpuMode::Host
+    );
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(None, GpuMode::Software2d),
+        SdkGpuMode::SwiftShaderIndirect
+    );
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(Some("angle_indirect"), GpuMode::Hardware3d),
+        SdkGpuMode::AngleIndirect
+    );
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(Some("swiftshader"), GpuMode::Hardware3d),
+        SdkGpuMode::SwiftShaderIndirect
+    );
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(Some("invalid_value"), GpuMode::Hardware3d),
+        SdkGpuMode::Host
+    );
+}
+
+#[test]
+fn flutter_run_stream_config_and_gpu_failure_hints_match_smooth_defaults() {
+    let cfg = build_flutter_run_stream_config(
+        "emulator-5554",
+        27183,
+        PathBuf::from("scrcpy-server.jar"),
+    );
+    assert_eq!(cfg.max_size, 720);
+    assert_eq!(cfg.bit_rate, 1_500_000);
+    assert_eq!(cfg.max_fps, 24);
+
+    assert!(format_sdk_boot_failure_hint(true).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
+    assert!(format_sdk_boot_failure_hint(false).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
 }

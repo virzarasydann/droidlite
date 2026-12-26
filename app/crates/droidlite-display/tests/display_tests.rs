@@ -7,10 +7,10 @@ use droidlite_display::{
     encode_control_message, encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button,
     hit_test_enable_accel_button, hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest,
     parse_raw_screencap, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
-    toolbar_button_event, validate_dropped_apk, viewer::action_button_rect, ControlMessage,
-    DecoderChain, DisplayConfig, DisplayError, H264Decoder, ScrcpyStreamHandle, SetupPhase,
-    StreamState, ToolbarButton, TouchAction, UpdateBannerAction, UpdateNotification, VideoFrame,
-    ViewerEvent, ViewerStatusInfo,
+    should_redraw_frame, toolbar_button_event, toolbar_button_release_event, validate_dropped_apk,
+    viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig, DisplayError,
+    H264Decoder, ScrcpyStreamHandle, SetupPhase, StreamState, ToolbarButton, TouchAction,
+    UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -217,6 +217,151 @@ fn toolbar_hit_test_maps_back_home_recents_and_rotate() {
 }
 
 #[test]
+fn flutter_smooth_display_config_caps_guest_software_encoder_load() {
+    let cfg = DisplayConfig::for_flutter_smooth(
+        "emulator-5554".to_string(),
+        27183,
+        PathBuf::from("scrcpy-server.jar"),
+    );
+    assert_eq!(cfg.max_size, 720);
+    assert_eq!(cfg.bit_rate, 1_500_000);
+    assert_eq!(cfg.max_fps, 24);
+}
+
+#[test]
+fn toolbar_button_release_event_emits_key_up_for_nav_keys_only() {
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Back),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: false,
+        }))
+    );
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Home),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: false,
+        }))
+    );
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Recents),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: false,
+        }))
+    );
+    assert_eq!(toolbar_button_release_event(ToolbarButton::Rotate), None);
+}
+
+#[test]
+fn should_redraw_frame_skips_idle_live_frames_and_redraws_on_events_or_capture() {
+    // Idle live stream: skip redundant 60Hz CPU software canvas rasterization.
+    assert!(!should_redraw_frame(false, false, false, true, false));
+    // New decoded video frame: redraw immediately.
+    assert!(should_redraw_frame(false, false, true, true, false));
+    // Local UI interaction / resize / toast / status change: redraw immediately.
+    assert!(should_redraw_frame(false, true, false, true, false));
+    // Standby dashboard during setup spinner: redraw for spinner animation.
+    assert!(should_redraw_frame(false, false, false, false, true));
+    // Screenshot capture mode: always redraw until target frame count.
+    assert!(should_redraw_frame(true, false, false, true, false));
+    // Idle standby dashboard (no spinner, no dirty): skip redundant redraws.
+    assert!(!should_redraw_frame(false, false, false, false, false));
+}
+
+#[test]
+fn viewer_status_info_equality_detects_any_rendered_field_change() {
+    let base = ViewerStatusInfo::default();
+    let mut accel = base.clone();
+    accel.accel_ready = !base.accel_ready;
+    assert_ne!(base, accel);
+
+    let mut hint = base.clone();
+    hint.setup_hint = "updated hint".to_string();
+    assert_ne!(base, hint);
+
+    let mut res = base.clone();
+    res.host_resources_label = "4096 MB RAM".to_string();
+    assert_ne!(base, res);
+
+    assert_eq!(base, base.clone());
+}
+
+#[test]
+fn broken_control_socket_clears_is_control_connected_on_send_error() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let keep_video = Arc::new(AtomicBool::new(true));
+    let keep_video_srv = Arc::clone(&keep_video);
+
+    let server = thread::spawn(move || {
+        let (mut video, _) = listener.accept().unwrap();
+        let (ctrl, _) = listener.accept().unwrap();
+        // Close the control socket immediately while keeping video open.
+        drop(ctrl);
+
+        let _ = video.write_all(&[0u8]);
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        let _ = video.write_all(&dev_name);
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        let _ = video.write_all(&hdr);
+        let _ = video.flush();
+
+        let until = Instant::now() + Duration::from_secs(3);
+        while keep_video_srv.load(Ordering::Relaxed) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stream.is_control_connected() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stream.is_control_connected());
+
+    // First send may hit TCP FIN or buffer; repeat briefly until kernel returns BrokenPipe/ECONNRESET.
+    let mut failed = false;
+    for _ in 0..50 {
+        if stream
+            .send_control(&ControlMessage::SetClipboard {
+                text: "x".repeat(4096),
+                paste: false,
+            })
+            .is_err()
+        {
+            failed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed, "expected write to closed control socket to fail");
+    assert!(
+        !stream.is_control_connected(),
+        "is_control_connected must be false after send_raw error"
+    );
+
+    keep_video.store(false, Ordering::Relaxed);
+    stream.stop();
+    let _ = server.join();
+}
+
+#[test]
 fn scrcpy_v2_control_encoder_matches_wire_format() {
     let key = encode_scrcpy_v2_control(&ControlMessage::Keycode {
         keycode: 4,
@@ -384,7 +529,9 @@ fn live_h264_scrcpy_stream_decodes_real_frame_and_receives_control_messages() {
     assert_eq!(received[32], 3); // scroll
     assert_eq!(received[53], 11); // rotate
 
+    assert!(stream.is_control_connected());
     stream.stop();
+    assert!(!stream.is_control_connected());
     let _ = server.join();
 }
 

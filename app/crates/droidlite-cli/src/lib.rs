@@ -4,7 +4,8 @@ pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
 pub use sdk_emulator::{
-    build_sdk_emulator_args, prepare_sdk_avd, SdkAvdSpec, SdkEmulatorProcess,
+    build_sdk_emulator_args, compute_sdk_emulator_resources, prepare_sdk_avd, SdkAvdSpec,
+    SdkEmulatorProcess, SdkGpuMode, SdkResourcePlan,
 };
 pub use setup::{
     build_linux_kvm_enable_script, detect_sdk_image_info, diagnose_linux_kvm, discover_sdk_roots,
@@ -19,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use droidlite_adb::{
-    build_flutter_run_args, find_adb_binary, find_flutter_binary, AdbClient, AdbDeviceState,
-    OsCommandRunner,
+    build_flutter_emulator_run_args, find_adb_binary, find_flutter_binary, AdbClient,
+    AdbDeviceState, OsCommandRunner,
 };
 use droidlite_core::{
     check_for_update, cleanup_old_binary_backup, download_and_apply_update, AppPaths, DisplaySpec,
@@ -438,11 +439,12 @@ pub fn run_from_env() -> i32 {
                         }
                     }
                     ViewerEvent::Control(ref msg) => {
-                        // Fallback input injection via `adb shell input` when scrcpy control isn't live yet.
+                        // Fallback input injection via `adb shell input` when scrcpy control isn't connected.
+                        // When scrcpy control is live, viewer.rs already dispatched this control message.
                         let scrcpy_live = slot_ctrl
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|h| h.send_control(msg).is_ok()))
+                            .and_then(|g| g.as_ref().map(|h| h.is_control_connected()))
                             .unwrap_or(false);
                         if !scrcpy_live {
                             if let Some(target) = serial_ctrl.lock().ok().and_then(|g| g.clone()) {
@@ -471,6 +473,11 @@ pub fn run_from_env() -> i32 {
                                 if let (Some(args), Ok(adb_bin)) = (maybe_args, find_adb_binary(None)) {
                                     std::thread::spawn(move || {
                                         let mut cmd = std::process::Command::new(adb_bin);
+                                        #[cfg(windows)]
+                                        {
+                                            use std::os::windows::process::CommandExt;
+                                            cmd.creation_flags(0x08000000);
+                                        }
                                         cmd.arg("-s").arg(target).arg("shell").args(args);
                                         let _ = cmd.output();
                                     });
@@ -626,10 +633,24 @@ pub fn run_from_env() -> i32 {
             });
 
             let serial = format!("127.0.0.1:{}", cfg.adb_port);
-            println!("Ready! Run: flutter run -d {serial}");
+            println!("Ready! Run: flutter run -d {serial} --no-enable-impeller");
 
-            let (_scrcpy_proc, stream_handle) =
-                start_live_stream(&paths, &cfg, &serial, fps, bitrate, scrcpy_jar.as_deref());
+            let start_jar = scrcpy_jar
+                .clone()
+                .or_else(|| find_scrcpy_server_jar(&paths.data_root));
+            let (_scrcpy_proc, stream_handle) = start_jar
+                .map(|jar_path| {
+                    let stream_cfg = DisplayConfig {
+                        serial: serial.clone(),
+                        stream_port: cfg.stream_port,
+                        max_size: cfg.display.width.max(cfg.display.height).max(1280),
+                        bit_rate: bitrate,
+                        max_fps: fps,
+                        server_jar: jar_path,
+                    };
+                    start_live_stream_with_config(&stream_cfg)
+                })
+                .unwrap_or((None, None));
 
             if no_viewer {
                 println!("Running headless (--no-viewer). Press Ctrl-C to stop.");
@@ -716,11 +737,24 @@ pub fn run_from_env() -> i32 {
                 started_vm = true;
             }
 
-            let (_scrcpy_proc, stream_handle) =
-                start_live_stream(&paths, &cfg, &serial, 60, 6_000_000, scrcpy_jar.as_deref());
+            let flutter_jar = scrcpy_jar
+                .clone()
+                .or_else(|| find_scrcpy_server_jar(&paths.data_root));
+            let display_cfg = build_flutter_run_stream_config(
+                &serial,
+                cfg.stream_port,
+                flutter_jar
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("scrcpy-server.jar")),
+            );
+            let (_scrcpy_proc, stream_handle) = if flutter_jar.is_some() {
+                start_live_stream_with_config(&display_cfg)
+            } else {
+                (None, None)
+            };
 
-            // Spawn `flutter run -d <serial>` with inherited stdio for Hot Reload (r/R).
-            let run_args = build_flutter_run_args(&serial, &flutter_args);
+            // Spawn `flutter run -d <serial> --no-enable-impeller` with inherited stdio for Hot Reload (r/R).
+            let run_args = build_flutter_emulator_run_args(&serial, &flutter_args);
             let mut flutter_cmd = std::process::Command::new(&flutter_bin);
             flutter_cmd.args(&run_args);
             if let Some(dir) = project_dir {
@@ -742,11 +776,6 @@ pub fn run_from_env() -> i32 {
             let probe = SystemHostProbe;
             let status = build_status_info(&paths, &cfg, &probe);
             let decoder = build_default_decoder_chain(cfg.display.width, cfg.display.height);
-            let display_cfg = DisplayConfig::for_flutter_smooth(
-                serial.clone(),
-                cfg.stream_port,
-                scrcpy_jar.unwrap_or_else(|| PathBuf::from("scrcpy-server.jar")),
-            );
             let opts = ViewerOptions {
                 screenshot_path: cli.screenshot,
                 screenshot_frames: 120,
@@ -1196,12 +1225,7 @@ fn try_connect_or_boot_vm(
             return;
         }
 
-        // Auto-fit guest RAM on laptops with tight free physical memory to avoid thrashing and ANRs.
         let free_ram = probe.free_ram_mb();
-        if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
-            cfg.ram_mb = 1024;
-            push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
-        }
 
         // Prefer Android SDK's official headless `emulator.exe -no-window` when booting an
         // Android SDK system-image (avoids Qt5*AndroidEmu.dll / glib-2-vs11.dll popups completely).
@@ -1209,6 +1233,30 @@ fn try_connect_or_boot_vm(
         if let (Some(img_info), Some((_, emu_bin))) =
             (detect_sdk_image_info(&img_path, &sdk_roots), sdk_emulator)
         {
+            let host_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            let plan = compute_sdk_emulator_resources(cfg.ram_mb, cfg.vcpus, free_ram, host_cpus);
+            let sdk_gpu = SdkGpuMode::from_env_or_gpu_mode(
+                std::env::var("DROIDLITE_SDK_GPU").ok().as_deref(),
+                cfg.gpu_mode,
+            );
+            push_phase_log(
+                &status_arc,
+                &format!(
+                    "[INFO] SDK RESOURCES: {} MB RAM, {} vCPU, {} MB HEAP, GPU={}",
+                    plan.ram_mb,
+                    plan.vcpus,
+                    plan.vm_heap_mb,
+                    sdk_gpu.as_flag()
+                ),
+            );
+            if plan.low_ram_warning {
+                push_phase_log(
+                    &status_arc,
+                    "[WARN] VERY LOW HOST RAM - SYSTEM UI MAY LAG",
+                );
+            }
             let avd_spec = SdkAvdSpec {
                 avd_name: format!("droidlite_{}", cfg.name),
                 sdk_root: img_info.sdk_root,
@@ -1216,8 +1264,10 @@ fn try_connect_or_boot_vm(
                 api_target: img_info.api_target,
                 sysdir_rel: img_info.sysdir_rel,
                 tag_id: img_info.tag_id,
-                ram_mb: cfg.ram_mb,
-                vcpus: cfg.vcpus,
+                ram_mb: plan.ram_mb,
+                vcpus: plan.vcpus,
+                vm_heap_mb: plan.vm_heap_mb,
+                gpu_mode: sdk_gpu,
                 width: cfg.display.width,
                 height: cfg.display.height,
                 dpi: cfg.display.dpi,
@@ -1228,10 +1278,10 @@ fn try_connect_or_boot_vm(
                     step: 5,
                     total: 5,
                     progress_pct: Some(25),
-                    current_action: format!("Booting SDK emulator ({} MB RAM)...", cfg.ram_mb),
+                    current_action: format!("Booting SDK emulator ({} MB RAM)...", plan.ram_mb),
                     download_target: None,
                 };
-                st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+                st.vm_state_label = format!("Booting Android ({} MB RAM)...", plan.ram_mb);
                 st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
             }
             let st_log = Arc::clone(&status_arc);
@@ -1253,6 +1303,13 @@ fn try_connect_or_boot_vm(
                         std::time::Duration::from_secs(1),
                     ) {
                         Ok(()) => {
+                            push_phase_log(&status_arc, "[WAIT] SETTLING SYSTEM UI...");
+                            let _ = droidlite_adb::wait_for_system_ui_ready(
+                                &adb,
+                                &emu_serial,
+                                std::time::Duration::from_secs(15),
+                                std::time::Duration::from_millis(500),
+                            );
                             let _ = droidlite_adb::apply_flutter_performance_tuning(
                                 &adb,
                                 &emu_serial,
@@ -1261,9 +1318,11 @@ fn try_connect_or_boot_vm(
                         }
                         Err(e) => {
                             if let Ok(mut st) = status_arc.lock() {
+                                let next_step = format_sdk_boot_failure_hint(true);
                                 st.push_log(format!("[ERR] BOOT TIMEOUT: {e}"));
+                                st.push_log(format!("[NEXT] {next_step}"));
                                 st.setup_phase = SetupPhase::ActionRequired {
-                                    next_step: "Check emulator log & retry".to_string(),
+                                    next_step: next_step.to_string(),
                                 };
                             }
                             return;
@@ -1272,15 +1331,22 @@ fn try_connect_or_boot_vm(
                 }
                 Err(e) => {
                     if let Ok(mut st) = status_arc.lock() {
+                        let next_step = format_sdk_boot_failure_hint(false);
                         st.push_log(format!("[ERR] EMULATOR START FAILED: {e}"));
+                        st.push_log(format!("[NEXT] {next_step}"));
                         st.setup_phase = SetupPhase::ActionRequired {
-                            next_step: "Check Android SDK emulator".to_string(),
+                            next_step: next_step.to_string(),
                         };
                     }
                     return;
                 }
             }
         } else if upstream_qemu.is_some() {
+            // Auto-fit guest RAM on laptops with tight free physical memory for non-SDK QEMU.
+            if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
+                cfg.ram_mb = 1024;
+                push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
+            }
             if let Ok(mut st) = status_arc.lock() {
                 st.setup_phase = SetupPhase::Running {
                     step: 5,
@@ -1337,7 +1403,7 @@ fn try_connect_or_boot_vm(
             st.adb_label = format!("{live_serial}  connected");
             st.flutter_label = "ready in flutter devices".to_string();
             st.vm_state_label = "Android VM live".to_string();
-            st.setup_hint = format!("flutter run -d {live_serial}");
+            st.setup_hint = format!("flutter run -d {live_serial} --no-enable-impeller");
             st.setup_phase = SetupPhase::CompletedReady;
             st.push_log(format!("[DONE] CONNECTED: {live_serial}"));
             st.push_log("[STREAM] ATTACHING LIVE DISPLAY...");
@@ -1447,45 +1513,45 @@ fn try_connect_or_boot_vm(
     }
 }
 
-fn start_live_stream(
-    paths: &AppPaths,
-    cfg: &InstanceConfig,
+pub fn build_flutter_run_stream_config(
     serial: &str,
-    fps: u32,
-    bitrate: u32,
-    override_jar: Option<&Path>,
+    stream_port: u16,
+    server_jar: PathBuf,
+) -> DisplayConfig {
+    DisplayConfig::for_flutter_smooth(serial.to_string(), stream_port, server_jar)
+}
+
+pub fn format_sdk_boot_failure_hint(is_timeout: bool) -> &'static str {
+    if is_timeout {
+        "Check log or try DROIDLITE_SDK_GPU=swiftshader_indirect"
+    } else {
+        "Check SDK emulator or try DROIDLITE_SDK_GPU=swiftshader_indirect"
+    }
+}
+
+fn start_live_stream_with_config(
+    display_cfg: &DisplayConfig,
 ) -> (Option<ScrcpyServerProcess>, Option<Arc<ScrcpyStreamHandle>>) {
-    let jar = override_jar
-        .map(Path::to_path_buf)
-        .or_else(|| find_scrcpy_server_jar(&paths.data_root));
-    let (Some(jar_path), Ok(adb_bin)) = (jar, find_adb_binary(None)) else {
+    let Ok(adb_bin) = find_adb_binary(None) else {
         return (None, None);
     };
 
     let adb = AdbClient::new(adb_bin.clone(), OsCommandRunner);
-    let display_cfg = DisplayConfig {
-        serial: serial.to_string(),
-        stream_port: cfg.stream_port,
-        max_size: cfg.display.width.max(cfg.display.height).max(1280),
-        bit_rate: bitrate,
-        max_fps: fps,
-        server_jar: jar_path,
-    };
-
-    let session = match start_scrcpy_session(&adb, &display_cfg) {
+    let session = match start_scrcpy_session(&adb, display_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("WARN: scrcpy session setup failed: {e}");
             return (None, None);
         }
     };
-    let server_proc = match ScrcpyServerProcess::spawn(&adb_bin, serial, &session.launch_args) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("WARN: scrcpy server launch failed: {e}");
-            return (None, None);
-        }
-    };
+    let server_proc =
+        match ScrcpyServerProcess::spawn(&adb_bin, &display_cfg.serial, &session.launch_args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("WARN: scrcpy server launch failed: {e}");
+                return (None, None);
+            }
+        };
     std::thread::sleep(std::time::Duration::from_millis(350));
     let handle = Arc::new(ScrcpyStreamHandle::connect(
         session.local_port,

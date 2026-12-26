@@ -36,9 +36,9 @@ impl DisplayConfig {
         Self {
             serial,
             stream_port,
-            max_size: 960,
-            bit_rate: 2_500_000,
-            max_fps: 30,
+            max_size: 720,
+            bit_rate: 1_500_000,
+            max_fps: 24,
             server_jar,
         }
     }

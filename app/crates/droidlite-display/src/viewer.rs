@@ -368,6 +368,24 @@ pub fn toolbar_button_event(btn: ToolbarButton) -> ViewerEvent {
     }
 }
 
+pub fn toolbar_button_release_event(btn: ToolbarButton) -> Option<ViewerEvent> {
+    match btn {
+        ToolbarButton::Back => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: false,
+        })),
+        ToolbarButton::Home => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: false,
+        })),
+        ToolbarButton::Recents => Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: false,
+        })),
+        ToolbarButton::Rotate => None,
+    }
+}
+
 pub fn map_pointer_to_guest(
     win_pos: (f32, f32),
     win_size: (u32, u32),
@@ -598,6 +616,14 @@ pub fn run_viewer_with_options(
                                 }
                             }
                             on_event(ev);
+                            if let Some(rel_ev) = toolbar_button_release_event(btn) {
+                                if let ViewerEvent::Control(ref msg) = rel_ev {
+                                    if let Some(stream) = &stream_opt {
+                                        let _ = stream.send_control(msg);
+                                    }
+                                }
+                                on_event(rel_ev);
+                            }
                         } else if current_live_frame.is_none()
                             && hit_test_enable_accel_button(
                                 cursor_pos,
@@ -667,9 +693,10 @@ pub fn run_viewer_with_options(
                     }
                 }
             }
-            WindowEvent::KeyboardInput { event: key_ev, .. } if key_ev.state == ElementState::Pressed => {
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                let pressed = key_ev.state == ElementState::Pressed;
                 let ctrl = modifiers.control_key() || modifiers.super_key();
-                if ctrl {
+                if pressed && ctrl {
                     if let Key::Character(ref ch) = key_ev.logical_key {
                         if ch.eq_ignore_ascii_case("v") {
                             if let Some(clip) = get_host_clipboard() {
@@ -700,18 +727,18 @@ pub fn run_viewer_with_options(
                     _ => None,
                 };
                 if let Some((keycode, label)) = mapped_keycode {
-                    if matches!(keycode, 3 | 4) {
+                    if pressed && matches!(keycode, 3 | 4) {
                         toast = Some(format!("Key: {label}"));
                     }
                     let msg = dispatch_control(
                         ControlMessage::Keycode {
                             keycode,
-                            down: true,
+                            down: pressed,
                         },
                         &stream_opt,
                     );
                     on_event(ViewerEvent::Control(msg));
-                } else if !ctrl {
+                } else if pressed && !ctrl {
                     if let Some(txt) = key_ev.text.as_deref() {
                         if !txt.is_empty() && !txt.chars().all(|c| c.is_control()) {
                             if let Some(stream) = &stream_opt {

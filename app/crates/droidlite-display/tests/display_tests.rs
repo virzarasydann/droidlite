@@ -7,10 +7,10 @@ use droidlite_display::{
     encode_control_message, encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button,
     hit_test_enable_accel_button, hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest,
     parse_raw_screencap, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
-    toolbar_button_event, validate_dropped_apk, viewer::action_button_rect, ControlMessage,
-    DecoderChain, DisplayConfig, DisplayError, H264Decoder, ScrcpyStreamHandle, SetupPhase,
-    StreamState, ToolbarButton, TouchAction, UpdateBannerAction, UpdateNotification, VideoFrame,
-    ViewerEvent, ViewerStatusInfo,
+    toolbar_button_event, toolbar_button_release_event, validate_dropped_apk,
+    viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig, DisplayError,
+    H264Decoder, ScrcpyStreamHandle, SetupPhase, StreamState, ToolbarButton, TouchAction,
+    UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -217,6 +217,44 @@ fn toolbar_hit_test_maps_back_home_recents_and_rotate() {
 }
 
 #[test]
+fn flutter_smooth_display_config_caps_guest_software_encoder_load() {
+    let cfg = DisplayConfig::for_flutter_smooth(
+        "emulator-5554".to_string(),
+        27183,
+        PathBuf::from("scrcpy-server.jar"),
+    );
+    assert_eq!(cfg.max_size, 720);
+    assert_eq!(cfg.bit_rate, 1_500_000);
+    assert_eq!(cfg.max_fps, 24);
+}
+
+#[test]
+fn toolbar_button_release_event_emits_key_up_for_nav_keys_only() {
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Back),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: false,
+        }))
+    );
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Home),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: false,
+        }))
+    );
+    assert_eq!(
+        toolbar_button_release_event(ToolbarButton::Recents),
+        Some(ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: false,
+        }))
+    );
+    assert_eq!(toolbar_button_release_event(ToolbarButton::Rotate), None);
+}
+
+#[test]
 fn scrcpy_v2_control_encoder_matches_wire_format() {
     let key = encode_scrcpy_v2_control(&ControlMessage::Keycode {
         keycode: 4,
@@ -384,7 +422,9 @@ fn live_h264_scrcpy_stream_decodes_real_frame_and_receives_control_messages() {
     assert_eq!(received[32], 3); // scroll
     assert_eq!(received[53], 11); // rotate
 
+    assert!(stream.is_control_connected());
     stream.stop();
+    assert!(!stream.is_control_connected());
     let _ = server.join();
 }
 

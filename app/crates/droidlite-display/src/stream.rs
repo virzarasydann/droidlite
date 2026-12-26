@@ -187,6 +187,10 @@ impl ScrcpyStreamHandle {
         self.h264_live.load(Ordering::Acquire)
     }
 
+    pub fn is_control_connected(&self) -> bool {
+        self.control_tx.lock().ok().is_some_and(|g| g.is_some())
+    }
+
     pub fn push_external_frame(&self, frame: VideoFrame, source: &str) {
         if self.h264_live.load(Ordering::Acquire) {
             return;

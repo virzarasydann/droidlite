@@ -439,11 +439,12 @@ pub fn run_from_env() -> i32 {
                         }
                     }
                     ViewerEvent::Control(ref msg) => {
-                        // Fallback input injection via `adb shell input` when scrcpy control isn't live yet.
+                        // Fallback input injection via `adb shell input` when scrcpy control isn't connected.
+                        // When scrcpy control is live, viewer.rs already dispatched this control message.
                         let scrcpy_live = slot_ctrl
                             .lock()
                             .ok()
-                            .and_then(|g| g.as_ref().map(|h| h.send_control(msg).is_ok()))
+                            .and_then(|g| g.as_ref().map(|h| h.is_control_connected()))
                             .unwrap_or(false);
                         if !scrcpy_live {
                             if let Some(target) = serial_ctrl.lock().ok().and_then(|g| g.clone()) {
@@ -472,6 +473,11 @@ pub fn run_from_env() -> i32 {
                                 if let (Some(args), Ok(adb_bin)) = (maybe_args, find_adb_binary(None)) {
                                     std::thread::spawn(move || {
                                         let mut cmd = std::process::Command::new(adb_bin);
+                                        #[cfg(windows)]
+                                        {
+                                            use std::os::windows::process::CommandExt;
+                                            cmd.creation_flags(0x08000000);
+                                        }
                                         cmd.arg("-s").arg(target).arg("shell").args(args);
                                         let _ = cmd.output();
                                     });

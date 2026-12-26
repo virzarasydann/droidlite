@@ -335,6 +335,9 @@ fn prepare_flutter_session_applies_tuning_reverses_and_waits_for_flutter() {
             ok(""), // screen_off_timeout
             ok(""), // stay_on_while_plugged_in
             ok(""), // debug.hwui.renderer skiagl
+            ok(""), // verifier_verify_adb_installs 0
+            ok(""), // package_verifier_enable 0
+            ok(""), // anr_show_background 0
             ok(""), // reverse 3000
             ok(r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#),
         ])),

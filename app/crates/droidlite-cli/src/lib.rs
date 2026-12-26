@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use droidlite_adb::{
-    build_flutter_run_args, find_adb_binary, find_flutter_binary, AdbClient, AdbDeviceState,
-    OsCommandRunner,
+    build_flutter_emulator_run_args, find_adb_binary, find_flutter_binary, AdbClient,
+    AdbDeviceState, OsCommandRunner,
 };
 use droidlite_core::{
     check_for_update, cleanup_old_binary_backup, download_and_apply_update, AppPaths, DisplaySpec,
@@ -627,7 +627,7 @@ pub fn run_from_env() -> i32 {
             });
 
             let serial = format!("127.0.0.1:{}", cfg.adb_port);
-            println!("Ready! Run: flutter run -d {serial}");
+            println!("Ready! Run: flutter run -d {serial} --no-enable-impeller");
 
             let (_scrcpy_proc, stream_handle) =
                 start_live_stream(&paths, &cfg, &serial, fps, bitrate, scrcpy_jar.as_deref());
@@ -720,8 +720,8 @@ pub fn run_from_env() -> i32 {
             let (_scrcpy_proc, stream_handle) =
                 start_live_stream(&paths, &cfg, &serial, 60, 6_000_000, scrcpy_jar.as_deref());
 
-            // Spawn `flutter run -d <serial>` with inherited stdio for Hot Reload (r/R).
-            let run_args = build_flutter_run_args(&serial, &flutter_args);
+            // Spawn `flutter run -d <serial> --no-enable-impeller` with inherited stdio for Hot Reload (r/R).
+            let run_args = build_flutter_emulator_run_args(&serial, &flutter_args);
             let mut flutter_cmd = std::process::Command::new(&flutter_bin);
             flutter_cmd.args(&run_args);
             if let Some(dir) = project_dir {
@@ -1275,6 +1275,13 @@ fn try_connect_or_boot_vm(
                         std::time::Duration::from_secs(1),
                     ) {
                         Ok(()) => {
+                            push_phase_log(&status_arc, "[WAIT] SETTLING SYSTEM UI...");
+                            let _ = droidlite_adb::wait_for_system_ui_ready(
+                                &adb,
+                                &emu_serial,
+                                std::time::Duration::from_secs(15),
+                                std::time::Duration::from_millis(500),
+                            );
                             let _ = droidlite_adb::apply_flutter_performance_tuning(
                                 &adb,
                                 &emu_serial,
@@ -1364,7 +1371,7 @@ fn try_connect_or_boot_vm(
             st.adb_label = format!("{live_serial}  connected");
             st.flutter_label = "ready in flutter devices".to_string();
             st.vm_state_label = "Android VM live".to_string();
-            st.setup_hint = format!("flutter run -d {live_serial}");
+            st.setup_hint = format!("flutter run -d {live_serial} --no-enable-impeller");
             st.setup_phase = SetupPhase::CompletedReady;
             st.push_log(format!("[DONE] CONNECTED: {live_serial}"));
             st.push_log("[STREAM] ATTACHING LIVE DISPLAY...");

@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{
-    apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_run_args,
-    cleanup_stale_adb_endpoints, find_adb_binary_in, find_adb_binary_with_sdk,
-    find_flutter_binary_in, setup_flutter_port_reverses, wait_for_boot_completed,
-    wait_for_flutter_device, AdbClient, AdbDeviceState, AdbError, CommandOutput, CommandRunner,
-    RuntimeTuningOptions,
+    apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_emulator_run_args,
+    build_flutter_run_args, cleanup_stale_adb_endpoints, find_adb_binary_in,
+    find_adb_binary_with_sdk, find_flutter_binary_in, setup_flutter_port_reverses,
+    wait_for_boot_completed, wait_for_flutter_device, wait_for_system_ui_ready, AdbClient,
+    AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
 };
 
 struct MockCommandRunner {
@@ -387,6 +387,65 @@ fn apply_flutter_performance_tuning_includes_stay_on_and_skiagl() {
     assert!(joined
         .iter()
         .any(|c| c.contains("setprop debug.hwui.renderer skiagl")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put global verifier_verify_adb_installs 0")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put global package_verifier_enable 0")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put secure anr_show_background 0")));
+}
+
+#[test]
+fn wait_for_system_ui_ready_polls_until_display_focus_and_degrades_gracefully_on_timeout() {
+    let ok_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok("WINDOW MANAGER DISPLAY CONTENTS\n  mCurrentFocus=Window{... com.android.launcher3}\n"),
+    ]);
+    let ok_client = AdbClient::new(PathBuf::from("adb"), ok_runner);
+    assert!(wait_for_system_ui_ready(
+        &ok_client,
+        "emulator-5554",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    let empty_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+    ]);
+    let empty_client = AdbClient::new(PathBuf::from("adb"), empty_runner);
+    assert!(!wait_for_system_ui_ready(
+        &empty_client,
+        "emulator-5554",
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+}
+
+#[test]
+fn build_flutter_emulator_run_args_disables_impeller_unless_user_overrides() {
+    let default_args = build_flutter_emulator_run_args("emulator-5554", &[]);
+    assert!(default_args.contains(&OsString::from("--no-enable-impeller")));
+
+    let keep_impeller =
+        build_flutter_emulator_run_args("emulator-5554", &["--enable-impeller".to_string()]);
+    assert!(!keep_impeller.contains(&OsString::from("--no-enable-impeller")));
+    assert!(keep_impeller.contains(&OsString::from("--enable-impeller")));
+
+    let explicit_off =
+        build_flutter_emulator_run_args("emulator-5554", &["--no-enable-impeller".to_string()]);
+    assert_eq!(
+        explicit_off
+            .iter()
+            .filter(|a| *a == "--no-enable-impeller")
+            .count(),
+        1
+    );
 }
 
 #[test]

@@ -635,8 +635,22 @@ pub fn run_from_env() -> i32 {
             let serial = format!("127.0.0.1:{}", cfg.adb_port);
             println!("Ready! Run: flutter run -d {serial} --no-enable-impeller");
 
-            let (_scrcpy_proc, stream_handle) =
-                start_live_stream(&paths, &cfg, &serial, fps, bitrate, scrcpy_jar.as_deref());
+            let start_jar = scrcpy_jar
+                .clone()
+                .or_else(|| find_scrcpy_server_jar(&paths.data_root));
+            let (_scrcpy_proc, stream_handle) = start_jar
+                .map(|jar_path| {
+                    let stream_cfg = DisplayConfig {
+                        serial: serial.clone(),
+                        stream_port: cfg.stream_port,
+                        max_size: cfg.display.width.max(cfg.display.height).max(1280),
+                        bit_rate: bitrate,
+                        max_fps: fps,
+                        server_jar: jar_path,
+                    };
+                    start_live_stream_with_config(&stream_cfg)
+                })
+                .unwrap_or((None, None));
 
             if no_viewer {
                 println!("Running headless (--no-viewer). Press Ctrl-C to stop.");
@@ -723,8 +737,21 @@ pub fn run_from_env() -> i32 {
                 started_vm = true;
             }
 
-            let (_scrcpy_proc, stream_handle) =
-                start_live_stream(&paths, &cfg, &serial, 60, 6_000_000, scrcpy_jar.as_deref());
+            let flutter_jar = scrcpy_jar
+                .clone()
+                .or_else(|| find_scrcpy_server_jar(&paths.data_root));
+            let display_cfg = build_flutter_run_stream_config(
+                &serial,
+                cfg.stream_port,
+                flutter_jar
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from("scrcpy-server.jar")),
+            );
+            let (_scrcpy_proc, stream_handle) = if flutter_jar.is_some() {
+                start_live_stream_with_config(&display_cfg)
+            } else {
+                (None, None)
+            };
 
             // Spawn `flutter run -d <serial> --no-enable-impeller` with inherited stdio for Hot Reload (r/R).
             let run_args = build_flutter_emulator_run_args(&serial, &flutter_args);
@@ -749,11 +776,6 @@ pub fn run_from_env() -> i32 {
             let probe = SystemHostProbe;
             let status = build_status_info(&paths, &cfg, &probe);
             let decoder = build_default_decoder_chain(cfg.display.width, cfg.display.height);
-            let display_cfg = DisplayConfig::for_flutter_smooth(
-                serial.clone(),
-                cfg.stream_port,
-                scrcpy_jar.unwrap_or_else(|| PathBuf::from("scrcpy-server.jar")),
-            );
             let opts = ViewerOptions {
                 screenshot_path: cli.screenshot,
                 screenshot_frames: 120,
@@ -1296,9 +1318,11 @@ fn try_connect_or_boot_vm(
                         }
                         Err(e) => {
                             if let Ok(mut st) = status_arc.lock() {
+                                let next_step = format_sdk_boot_failure_hint(true);
                                 st.push_log(format!("[ERR] BOOT TIMEOUT: {e}"));
+                                st.push_log(format!("[NEXT] {next_step}"));
                                 st.setup_phase = SetupPhase::ActionRequired {
-                                    next_step: "Check emulator log & retry".to_string(),
+                                    next_step: next_step.to_string(),
                                 };
                             }
                             return;
@@ -1307,9 +1331,11 @@ fn try_connect_or_boot_vm(
                 }
                 Err(e) => {
                     if let Ok(mut st) = status_arc.lock() {
+                        let next_step = format_sdk_boot_failure_hint(false);
                         st.push_log(format!("[ERR] EMULATOR START FAILED: {e}"));
+                        st.push_log(format!("[NEXT] {next_step}"));
                         st.setup_phase = SetupPhase::ActionRequired {
-                            next_step: "Check Android SDK emulator".to_string(),
+                            next_step: next_step.to_string(),
                         };
                     }
                     return;
@@ -1487,45 +1513,45 @@ fn try_connect_or_boot_vm(
     }
 }
 
-fn start_live_stream(
-    paths: &AppPaths,
-    cfg: &InstanceConfig,
+pub fn build_flutter_run_stream_config(
     serial: &str,
-    fps: u32,
-    bitrate: u32,
-    override_jar: Option<&Path>,
+    stream_port: u16,
+    server_jar: PathBuf,
+) -> DisplayConfig {
+    DisplayConfig::for_flutter_smooth(serial.to_string(), stream_port, server_jar)
+}
+
+pub fn format_sdk_boot_failure_hint(is_timeout: bool) -> &'static str {
+    if is_timeout {
+        "Check log or try DROIDLITE_SDK_GPU=swiftshader_indirect"
+    } else {
+        "Check SDK emulator or try DROIDLITE_SDK_GPU=swiftshader_indirect"
+    }
+}
+
+fn start_live_stream_with_config(
+    display_cfg: &DisplayConfig,
 ) -> (Option<ScrcpyServerProcess>, Option<Arc<ScrcpyStreamHandle>>) {
-    let jar = override_jar
-        .map(Path::to_path_buf)
-        .or_else(|| find_scrcpy_server_jar(&paths.data_root));
-    let (Some(jar_path), Ok(adb_bin)) = (jar, find_adb_binary(None)) else {
+    let Ok(adb_bin) = find_adb_binary(None) else {
         return (None, None);
     };
 
     let adb = AdbClient::new(adb_bin.clone(), OsCommandRunner);
-    let display_cfg = DisplayConfig {
-        serial: serial.to_string(),
-        stream_port: cfg.stream_port,
-        max_size: cfg.display.width.max(cfg.display.height).max(1280),
-        bit_rate: bitrate,
-        max_fps: fps,
-        server_jar: jar_path,
-    };
-
-    let session = match start_scrcpy_session(&adb, &display_cfg) {
+    let session = match start_scrcpy_session(&adb, display_cfg) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("WARN: scrcpy session setup failed: {e}");
             return (None, None);
         }
     };
-    let server_proc = match ScrcpyServerProcess::spawn(&adb_bin, serial, &session.launch_args) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("WARN: scrcpy server launch failed: {e}");
-            return (None, None);
-        }
-    };
+    let server_proc =
+        match ScrcpyServerProcess::spawn(&adb_bin, &display_cfg.serial, &session.launch_args) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("WARN: scrcpy server launch failed: {e}");
+                return (None, None);
+            }
+        };
     std::thread::sleep(std::time::Duration::from_millis(350));
     let handle = Arc::new(ScrcpyStreamHandle::connect(
         session.local_port,

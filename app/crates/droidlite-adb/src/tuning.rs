@@ -98,17 +98,18 @@ pub fn apply_flutter_performance_tuning<R: CommandRunner>(
         &["settings", "put", "global", "stay_on_while_plugged_in", "7"],
     )?;
     adb.shell(serial, &["setprop", "debug.hwui.renderer", "skiagl"])?;
-    adb.shell(
+    // Best-effort optional settings: stripped AOSP images may omit verifier or ANR toggles.
+    let _ = adb.shell(
         serial,
         &["settings", "put", "global", "verifier_verify_adb_installs", "0"],
-    )?;
-    adb.shell(
+    );
+    let _ = adb.shell(
         serial,
         &["settings", "put", "global", "package_verifier_enable", "0"],
-    )?;
-    adb.shell(
+    );
+    let _ = adb.shell(
         serial,
         &["settings", "put", "secure", "anr_show_background", "0"],
-    )?;
+    );
     Ok(())
 }

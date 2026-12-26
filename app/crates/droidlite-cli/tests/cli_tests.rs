@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
 use droidlite_cli::{
-    build_linux_kvm_enable_script, build_sdk_emulator_args, compute_sdk_emulator_resources,
-    detect_sdk_image_info, diagnose_linux_kvm, find_base_image_in, find_qemu_binary_in,
-    is_android_sdk_internal_qemu, parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line,
-    AccelDiagnosis, DroidLiteApp, SdkAvdSpec, SdkGpuMode, SdkResourcePlan,
+    build_flutter_run_stream_config, build_linux_kvm_enable_script, build_sdk_emulator_args,
+    compute_sdk_emulator_resources, detect_sdk_image_info, diagnose_linux_kvm, find_base_image_in,
+    find_qemu_binary_in, format_sdk_boot_failure_hint, is_android_sdk_internal_qemu,
+    parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
+    SdkAvdSpec, SdkGpuMode, SdkResourcePlan,
 };
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
@@ -602,4 +603,19 @@ fn sdk_gpu_mode_respects_env_override_and_falls_back_safely() {
         SdkGpuMode::from_env_or_gpu_mode(Some("invalid_value"), GpuMode::Hardware3d),
         SdkGpuMode::Host
     );
+}
+
+#[test]
+fn flutter_run_stream_config_and_gpu_failure_hints_match_smooth_defaults() {
+    let cfg = build_flutter_run_stream_config(
+        "emulator-5554",
+        27183,
+        PathBuf::from("scrcpy-server.jar"),
+    );
+    assert_eq!(cfg.max_size, 720);
+    assert_eq!(cfg.bit_rate, 1_500_000);
+    assert_eq!(cfg.max_fps, 24);
+
+    assert!(format_sdk_boot_failure_hint(true).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
+    assert!(format_sdk_boot_failure_hint(false).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
 }

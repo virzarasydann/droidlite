@@ -425,6 +425,84 @@ fn wait_for_system_ui_ready_polls_until_display_focus_and_degrades_gracefully_on
         Duration::from_millis(5),
     )
     .unwrap());
+
+    // Boot complete but dumpsys returns empty string (stripped image / not ready yet).
+    let blank_dumpsys_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok(""),
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok(""),
+    ]);
+    let blank_client = AdbClient::new(PathBuf::from("adb"), blank_dumpsys_runner);
+    assert!(!wait_for_system_ui_ready(
+        &blank_client,
+        "emulator-5554",
+        Duration::from_millis(15),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    // Boot complete but dumpsys fails with non-zero exit code.
+    let err_dumpsys_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "Can't find service: window".to_string(),
+        },
+        MockCommandRunner::ok("1\n"),
+        CommandOutput {
+            status_code: 1,
+            stdout: String::new(),
+            stderr: "Can't find service: window".to_string(),
+        },
+    ]);
+    let err_client = AdbClient::new(PathBuf::from("adb"), err_dumpsys_runner);
+    assert!(!wait_for_system_ui_ready(
+        &err_client,
+        "emulator-5554",
+        Duration::from_millis(15),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+
+    // Boot complete and dumpsys contains "Display:" fallback without mCurrentFocus.
+    let display_only_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok("WINDOW MANAGER DISPLAY CONTENTS\n  Display: mDisplayId=0\n"),
+    ]);
+    let display_client = AdbClient::new(PathBuf::from("adb"), display_only_runner);
+    assert!(wait_for_system_ui_ready(
+        &display_client,
+        "emulator-5554",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap());
+}
+
+#[test]
+fn apply_flutter_performance_tuning_ignores_optional_setting_failures() {
+    let fail = || CommandOutput {
+        status_code: 1,
+        stdout: String::new(),
+        stderr: "setting unavailable".to_string(),
+    };
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok(""), // window_animation_scale
+        MockCommandRunner::ok(""), // transition_animation_scale
+        MockCommandRunner::ok(""), // animator_duration_scale
+        MockCommandRunner::ok(""), // screen_off_timeout
+        MockCommandRunner::ok(""), // stay_on_while_plugged_in
+        MockCommandRunner::ok(""), // debug.hwui.renderer skiagl
+        fail(),                    // verifier_verify_adb_installs
+        fail(),                    // package_verifier_enable
+        fail(),                    // anr_show_background
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    apply_flutter_performance_tuning(&client, "emulator-5554").unwrap();
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls.len(), 9);
 }
 
 #[test]

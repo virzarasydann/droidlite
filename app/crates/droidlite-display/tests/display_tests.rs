@@ -271,6 +271,97 @@ fn should_redraw_frame_skips_idle_live_frames_and_redraws_on_events_or_capture()
 }
 
 #[test]
+fn viewer_status_info_equality_detects_any_rendered_field_change() {
+    let base = ViewerStatusInfo::default();
+    let mut accel = base.clone();
+    accel.accel_ready = !base.accel_ready;
+    assert_ne!(base, accel);
+
+    let mut hint = base.clone();
+    hint.setup_hint = "updated hint".to_string();
+    assert_ne!(base, hint);
+
+    let mut res = base.clone();
+    res.host_resources_label = "4096 MB RAM".to_string();
+    assert_ne!(base, res);
+
+    assert_eq!(base, base.clone());
+}
+
+#[test]
+fn broken_control_socket_clears_is_control_connected_on_send_error() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let keep_video = Arc::new(AtomicBool::new(true));
+    let keep_video_srv = Arc::clone(&keep_video);
+
+    let server = thread::spawn(move || {
+        let (mut video, _) = listener.accept().unwrap();
+        let (ctrl, _) = listener.accept().unwrap();
+        // Close the control socket immediately while keeping video open.
+        drop(ctrl);
+
+        let _ = video.write_all(&[0u8]);
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        let _ = video.write_all(&dev_name);
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        let _ = video.write_all(&hdr);
+        let _ = video.flush();
+
+        let until = Instant::now() + Duration::from_secs(3);
+        while keep_video_srv.load(Ordering::Relaxed) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !stream.is_control_connected() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stream.is_control_connected());
+
+    // First send may hit TCP FIN or buffer; repeat briefly until kernel returns BrokenPipe/ECONNRESET.
+    let mut failed = false;
+    for _ in 0..50 {
+        if stream
+            .send_control(&ControlMessage::SetClipboard {
+                text: "x".repeat(4096),
+                paste: false,
+            })
+            .is_err()
+        {
+            failed = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(failed, "expected write to closed control socket to fail");
+    assert!(
+        !stream.is_control_connected(),
+        "is_control_connected must be false after send_raw error"
+    );
+
+    keep_video.store(false, Ordering::Relaxed);
+    stream.stop();
+    let _ = server.join();
+}
+
+#[test]
 fn scrcpy_v2_control_encoder_matches_wire_format() {
     let key = encode_scrcpy_v2_control(&ControlMessage::Keycode {
         keycode: 4,

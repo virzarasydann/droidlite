@@ -228,6 +228,11 @@ impl SdkEmulatorProcess {
         prepare_sdk_avd(spec)?;
         let args = build_sdk_emulator_args(spec);
         let mut cmd = Command::new(emulator_bin);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
         cmd.args(&args)
             .env("ANDROID_SDK_ROOT", &spec.sdk_root)
             .env("ANDROID_HOME", &spec.sdk_root)

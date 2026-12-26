@@ -75,7 +75,7 @@ pub enum SetupPhase {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerStatusInfo {
     pub app_version: String,
     pub is_windows: bool,
@@ -492,14 +492,7 @@ pub fn run_viewer_with_options(
     let mut dirty = true;
     let mut last_stream_state = StreamState::Standby;
     let mut last_update_note = UpdateNotification::None;
-    let mut last_status_sig: (bool, String, String, usize, Option<String>, SetupPhase) = (
-        false,
-        String::new(),
-        String::new(),
-        0,
-        None,
-        SetupPhase::Idle,
-    );
+    let mut last_status = options.status.clone();
     let first_err: Arc<Mutex<Option<DisplayError>>> = Arc::new(Mutex::new(None));
     let first_err_cb = Arc::clone(&first_err);
     let screenshot_path = options.screenshot_path.clone();
@@ -824,17 +817,9 @@ pub fn run_viewer_with_options(
                     StreamState::Standby
                 };
 
-                let status_sig = (
-                    status.vm_running,
-                    status.vm_state_label.clone(),
-                    status.adb_label.clone(),
-                    status.setup_logs.len(),
-                    status.setup_logs.last().cloned(),
-                    status.setup_phase.clone(),
-                );
                 if stream_state != last_stream_state
                     || update_note != last_update_note
-                    || status_sig != last_status_sig
+                    || status != last_status
                 {
                     dirty = true;
                 }
@@ -864,7 +849,7 @@ pub fn run_viewer_with_options(
                 );
                 last_stream_state = stream_state;
                 last_update_note = update_note;
-                last_status_sig = status_sig;
+                last_status = status.clone();
                 dirty = false;
                 if let Err(e) = renderer.render(&canvas) {
                     if let Ok(mut slot) = first_err_cb.lock() {

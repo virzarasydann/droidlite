@@ -513,7 +513,7 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
         ram_mb: 1536,
         vcpus: 2,
         vm_heap_mb: 384,
-        gpu_mode: SdkGpuMode::Host,
+        gpu_mode: SdkGpuMode::Auto,
         width: 720,
         height: 1280,
         dpi: 320,
@@ -524,7 +524,7 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     assert!(cfg.contains("PlayStore.enabled=false"));
     assert!(cfg.contains("image.sysdir.1=system-images/android-33/default/x86_64/"));
     assert!(cfg.contains("vm.heapSize=384"));
-    assert!(cfg.contains("hw.gpu.mode=host"));
+    assert!(cfg.contains("hw.gpu.mode=auto"));
     assert!(cfg.contains("hw.gps=no"));
     assert!(cfg.contains("hw.sensors.proximity=no"));
     assert!(cfg.contains("hw.sensors.orientation=no"));
@@ -538,8 +538,8 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     assert!(args.contains(&"-no-snapshot-save".to_string()));
     assert!(!args.contains(&"-no-metrics".to_string()));
     assert!(args.contains(&"-port".to_string()));
-    assert!(args.windows(2).any(|w| w == ["-gpu", "host"]));
-    assert!(args.windows(2).any(|w| w == ["-feature", "-Vulkan"]));
+    assert!(args.windows(2).any(|w| w == ["-gpu", "auto"]));
+    assert!(!args.contains(&"-Vulkan".to_string()));
     assert!(args.windows(2).any(|w| w == ["-camera-back", "none"]));
     assert!(args.windows(2).any(|w| w == ["-camera-front", "none"]));
     let _ = fs::remove_dir_all(&root);
@@ -554,11 +554,15 @@ fn compute_sdk_emulator_resources_scales_ram_heap_and_vcpus_without_crushing_aos
     assert_eq!(plenty.vcpus, 4);
     assert!(!plenty.low_ram_warning);
 
-    // Moderate free RAM (2400 MB) on 4-core host: keeps 1536 MB (never crushes to 1024 MB) & 3 vCPUs.
+    // 6-core host: steps up to 3 vCPUs while leaving cores for host rendering.
+    let six_core = compute_sdk_emulator_resources(1536, 2, 4096, 6);
+    assert_eq!(six_core.vcpus, 3);
+
+    // Moderate free RAM (2400 MB) on 4-core host: keeps 1536 MB & 2 vCPUs (do not starve host).
     let moderate = compute_sdk_emulator_resources(1536, 2, 2400, 4);
     assert_eq!(moderate.ram_mb, 1536);
     assert_eq!(moderate.vm_heap_mb, 256);
-    assert_eq!(moderate.vcpus, 3);
+    assert_eq!(moderate.vcpus, 2);
     assert!(!moderate.low_ram_warning);
 
     // Tight host RAM (1800 MB): steps down to 1280 MB rather than 1024 MB.
@@ -585,6 +589,10 @@ fn compute_sdk_emulator_resources_scales_ram_heap_and_vcpus_without_crushing_aos
 fn sdk_gpu_mode_respects_env_override_and_falls_back_safely() {
     assert_eq!(
         SdkGpuMode::from_env_or_gpu_mode(None, GpuMode::Hardware3d),
+        SdkGpuMode::Auto
+    );
+    assert_eq!(
+        SdkGpuMode::from_env_or_gpu_mode(Some("host"), GpuMode::Hardware3d),
         SdkGpuMode::Host
     );
     assert_eq!(
@@ -601,7 +609,7 @@ fn sdk_gpu_mode_respects_env_override_and_falls_back_safely() {
     );
     assert_eq!(
         SdkGpuMode::from_env_or_gpu_mode(Some("invalid_value"), GpuMode::Hardware3d),
-        SdkGpuMode::Host
+        SdkGpuMode::Auto
     );
 }
 

@@ -36,7 +36,7 @@ impl SdkGpuMode {
             }
         }
         match gpu_mode {
-            GpuMode::Hardware3d => SdkGpuMode::Host,
+            GpuMode::Hardware3d => SdkGpuMode::Auto,
             GpuMode::Software2d => SdkGpuMode::SwiftShaderIndirect,
         }
     }
@@ -80,9 +80,9 @@ pub fn compute_sdk_emulator_resources(
     };
     let host_cap = host_logical_cpus.max(1) as u32;
     let vcpus = if cfg_vcpus <= 2 {
-        if host_cap >= 6 {
+        if host_cap >= 8 {
             4
-        } else if host_cap >= 4 {
+        } else if host_cap >= 6 {
             3
         } else {
             cfg_vcpus.max(1).min(host_cap)
@@ -199,8 +199,6 @@ pub fn build_sdk_emulator_args(spec: &SdkAvdSpec) -> Vec<String> {
         "none".to_string(),
         "-camera-front".to_string(),
         "none".to_string(),
-        "-feature".to_string(),
-        "-Vulkan".to_string(),
         "-gpu".to_string(),
         spec.gpu_mode.as_flag().to_string(),
         "-memory".to_string(),

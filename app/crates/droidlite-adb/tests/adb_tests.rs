@@ -316,6 +316,31 @@ fn collect_boot_diagnostics_captures_props_devices_and_highlights_key_logcat_err
 }
 
 #[test]
+fn wait_for_boot_completed_with_diagnostics_reports_exit_instead_of_timeout_when_process_dies_mid_poll() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok("0\n")]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let mut checks = 0u32;
+    let err = wait_for_boot_completed_with_diagnostics(
+        &client,
+        "emulator-5554",
+        Duration::from_millis(0),
+        Duration::from_millis(5),
+        Duration::from_secs(60),
+        || {
+            checks += 1;
+            if checks >= 2 {
+                Err("SDK emulator exited early with code -1073741819".to_string())
+            } else {
+                Ok(())
+            }
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, AdbError::CommandFailed(ref msg) if msg.contains("-1073741819")));
+}
+
+#[test]
 fn apply_runtime_tuning_sets_zero_animations_and_disables_packages() {
     let runner = MockCommandRunner::new(vec![]);
     let client = AdbClient::new(PathBuf::from("adb"), runner);

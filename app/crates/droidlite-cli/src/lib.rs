@@ -1530,7 +1530,7 @@ fn try_connect_or_boot_vm(
                     match droidlite_adb::wait_for_boot_completed_with_diagnostics(
                         &adb,
                         &emu_serial,
-                        std::time::Duration::from_secs(90),
+                        std::time::Duration::from_secs(180),
                         std::time::Duration::from_secs(1),
                         std::time::Duration::from_secs(10),
                         || {
@@ -1568,6 +1568,9 @@ fn try_connect_or_boot_vm(
                             connected_serial = Some(emu_serial);
                         }
                         Err(e) => {
+                            let exit_code = sdk_emu_arc.lock().ok().and_then(|mut s| {
+                                s.as_mut().and_then(|emu| emu.try_exit_code())
+                            });
                             let diag = droidlite_adb::collect_boot_diagnostics(&adb, &emu_serial);
                             let summary = format!(
                                 "[DIAG] ADB={} BOOT={} ANIM={} SF={}",
@@ -1585,6 +1588,13 @@ fn try_connect_or_boot_vm(
                             } else {
                                 "EMULATOR EXITED"
                             };
+                            if let Some(code) = exit_code {
+                                log_line(
+                                    &status_arc,
+                                    logger.as_deref(),
+                                    &format!("[DIAG] EMULATOR_EXIT_CODE={code}"),
+                                );
+                            }
                             log_line(&status_arc, logger.as_deref(), &summary);
                             for err_line in &top_errs {
                                 log_line(
@@ -1599,9 +1609,12 @@ fn try_connect_or_boot_vm(
                                 &format!("[ERR] {tag}: {e}"),
                             );
                             if let Some(ref l) = logger {
-                                if l.write_artifact("boot-diagnostics.log", &diag.format_full_report())
-                                    .is_ok()
-                                {
+                                let mut full_report = diag.format_full_report();
+                                if let Some(code) = exit_code {
+                                    full_report =
+                                        format!("emulator_exit_code={code}\n{full_report}");
+                                }
+                                if l.write_artifact("boot-diagnostics.log", &full_report).is_ok() {
                                     log_line(
                                         &status_arc,
                                         None,

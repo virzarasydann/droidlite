@@ -237,6 +237,7 @@ pub fn wait_for_boot_completed_with_diagnostics<R: CommandRunner>(
             Ok(_) => last_shell_err = None,
             Err(e) => last_shell_err = Some(e.to_string()),
         }
+        check_alive().map_err(AdbError::CommandFailed)?;
         if start.elapsed() >= timeout {
             return Err(AdbError::BootTimeout {
                 timeout_secs: timeout.as_secs(),

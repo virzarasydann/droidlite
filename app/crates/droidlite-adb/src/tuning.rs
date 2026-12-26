@@ -328,5 +328,6 @@ pub fn apply_flutter_performance_tuning<R: CommandRunner>(
         serial,
         &["settings", "put", "secure", "anr_show_background", "0"],
     );
+    let _ = adb.shell(serial, &["wm", "dismiss-keyguard"]);
     Ok(())
 }

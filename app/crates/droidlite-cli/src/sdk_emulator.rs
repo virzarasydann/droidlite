@@ -4,8 +4,19 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 
+use std::time::{Duration, Instant};
+
 use droidlite_core::GpuMode;
 use droidlite_vmm::{configure_command_for_guard, ProcessGuard};
+
+pub const SDK_READY_SNAPSHOT_NAME: &str = "droidlite_ready";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SdkSnapshotMode {
+    ColdBootSaveReady,
+    LoadNamed(String),
+    ColdBootNoSnapshot,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SdkGpuMode {
@@ -114,12 +125,82 @@ pub struct SdkAvdSpec {
     pub height: u32,
     pub dpi: u32,
     pub console_port: u16,
+    pub snapshot_mode: SdkSnapshotMode,
+}
+
+impl SdkAvdSpec {
+    pub fn snapshot_fingerprint(&self) -> String {
+        format!(
+            "api={};sysdir={};tag={};ram={};vcpus={};heap={};gpu={};lcd={}x{}@{}",
+            self.api_target,
+            self.sysdir_rel.trim_end_matches('/'),
+            self.tag_id,
+            self.ram_mb,
+            self.vcpus.max(1),
+            self.vm_heap_mb,
+            self.gpu_mode.as_flag(),
+            self.width,
+            self.height,
+            self.dpi
+        )
+    }
+}
+
+pub fn sdk_avd_dir(spec: &SdkAvdSpec) -> PathBuf {
+    spec.avd_home.join(format!("{}.avd", spec.avd_name))
+}
+
+pub fn sdk_snapshot_is_valid(avd_dir: &Path, name: &str, expected_fingerprint: &str) -> bool {
+    let snap_dir = avd_dir.join("snapshots").join(name);
+    if !snap_dir.join("snapshot.pb").is_file() {
+        return false;
+    }
+    let fp_path = snap_dir.join("droidlite.fingerprint");
+    match fs::read_to_string(fp_path) {
+        Ok(content) => content.trim() == expected_fingerprint.trim(),
+        Err(_) => false,
+    }
+}
+
+pub fn write_sdk_snapshot_fingerprint(
+    avd_dir: &Path,
+    name: &str,
+    fingerprint: &str,
+) -> Result<(), String> {
+    let snap_dir = avd_dir.join("snapshots").join(name);
+    let pb_path = snap_dir.join("snapshot.pb");
+    if !pb_path.is_file() {
+        return Err(format!("Snapshot metadata missing at {}", pb_path.display()));
+    }
+    let fp_path = snap_dir.join("droidlite.fingerprint");
+    fs::write(&fp_path, format!("{}\n", fingerprint.trim()))
+        .map_err(|e| format!("Failed writing {}: {e}", fp_path.display()))
+}
+
+pub fn invalidate_sdk_snapshot(avd_dir: &Path, name: &str) {
+    let snap_dir = avd_dir.join("snapshots").join(name);
+    let _ = fs::remove_dir_all(snap_dir);
+}
+
+pub fn sdk_boot_timeout_secs(is_snapshot_load: bool, env_override: Option<&str>) -> u64 {
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<u64>() {
+            if parsed >= 30 {
+                return parsed.min(1800);
+            }
+        }
+    }
+    if is_snapshot_load {
+        60
+    } else {
+        360
+    }
 }
 
 pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
     fs::create_dir_all(&spec.avd_home)
         .map_err(|e| format!("Failed creating AVD home {}: {e}", spec.avd_home.display()))?;
-    let avd_dir = spec.avd_home.join(format!("{}.avd", spec.avd_name));
+    let avd_dir = sdk_avd_dir(spec);
     fs::create_dir_all(&avd_dir)
         .map_err(|e| format!("Failed creating AVD dir {}: {e}", avd_dir.display()))?;
 
@@ -138,6 +219,11 @@ pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
     } else {
         format!("{}/", spec.sysdir_rel)
     };
+    let force_cold = if spec.snapshot_mode == SdkSnapshotMode::ColdBootNoSnapshot {
+        "yes"
+    } else {
+        "no"
+    };
     let cfg_body = format!(
         "AvdId={name}\n\
          PlayStore.enabled=false\n\
@@ -145,7 +231,7 @@ pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
          avd.ini.displayname=DroidLite\n\
          avd.ini.encoding=UTF-8\n\
          disk.dataPartition.size=4096M\n\
-         fastboot.forceColdBoot=yes\n\
+         fastboot.forceColdBoot={force_cold}\n\
          hw.accelerometer=no\n\
          hw.audioInput=no\n\
          hw.audioOutput=no\n\
@@ -171,6 +257,7 @@ pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
          tag.id={tag}\n\
          vm.heapSize={vm_heap}\n",
         name = spec.avd_name,
+        force_cold = force_cold,
         cores = spec.vcpus.max(1),
         gpu = spec.gpu_mode.as_flag(),
         dpi = spec.dpi,
@@ -183,18 +270,36 @@ pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
     );
     fs::write(&cfg_path, cfg_body)
         .map_err(|e| format!("Failed writing {}: {e}", cfg_path.display()))?;
+
+    let qb_path = avd_dir.join("quickbootChoice.ini");
+    fs::write(&qb_path, "saveOnExit = false\n")
+        .map_err(|e| format!("Failed writing {}: {e}", qb_path.display()))?;
     Ok(avd_dir)
 }
 
 pub fn build_sdk_emulator_args(spec: &SdkAvdSpec) -> Vec<String> {
-    vec![
+    let mut args = vec![
         "-avd".to_string(),
         spec.avd_name.clone(),
         "-no-window".to_string(),
         "-no-boot-anim".to_string(),
         "-no-audio".to_string(),
-        "-no-snapshot-load".to_string(),
-        "-no-snapshot-save".to_string(),
+    ];
+    match spec.snapshot_mode {
+        SdkSnapshotMode::ColdBootSaveReady => {
+            args.push("-no-snapshot-load".to_string());
+        }
+        SdkSnapshotMode::LoadNamed(ref name) => {
+            args.push("-snapshot".to_string());
+            args.push(name.clone());
+            args.push("-no-snapshot-save".to_string());
+        }
+        SdkSnapshotMode::ColdBootNoSnapshot => {
+            args.push("-no-snapshot-load".to_string());
+            args.push("-no-snapshot-save".to_string());
+        }
+    }
+    args.extend([
         "-camera-back".to_string(),
         "none".to_string(),
         "-camera-front".to_string(),
@@ -207,7 +312,8 @@ pub fn build_sdk_emulator_args(spec: &SdkAvdSpec) -> Vec<String> {
         spec.vcpus.max(1).to_string(),
         "-port".to_string(),
         spec.console_port.to_string(),
-    ]
+    ]);
+    args
 }
 
 pub struct SdkEmulatorProcess {
@@ -276,6 +382,41 @@ impl SdkEmulatorProcess {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             _ => None,
         }
+    }
+
+    pub fn stop_gracefully(&mut self, adb_bin: Option<&Path>) {
+        if let Some(adb) = adb_bin {
+            if let Some(child) = self.child.as_mut() {
+                let running = matches!(child.try_wait(), Ok(None));
+                if running {
+                    let mut cmd = Command::new(adb);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x08000000);
+                    }
+                    let _ = cmd
+                        .args(["-s", &format!("emulator-{}", self.console_port), "emu", "kill"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                self.child = None;
+                                self.guard = None;
+                                return;
+                            }
+                            Ok(None) => thread::sleep(Duration::from_millis(200)),
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        self.stop();
     }
 
     pub fn stop(&mut self) {

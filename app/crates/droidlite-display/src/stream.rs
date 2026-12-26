@@ -88,7 +88,10 @@ impl ScrcpyStreamHandle {
                         attempt = 0;
                     }
                     Err(reason) => {
-                        h264.store(false, Ordering::Release);
+                        let was_h264_live = h264.swap(false, Ordering::AcqRel);
+                        if was_h264_live {
+                            attempt = 0;
+                        }
                         if let Ok(mut guard) = ctrl.lock() {
                             *guard = None;
                         }

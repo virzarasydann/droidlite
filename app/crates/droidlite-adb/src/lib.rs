@@ -358,6 +358,26 @@ impl<R: CommandRunner> AdbClient<R> {
         Ok(())
     }
 
+    pub fn emu_command(&self, serial: &str, emu_args: &[&str]) -> Result<String, AdbError> {
+        let mut args = vec![
+            OsString::from("-s"),
+            OsString::from(serial),
+            OsString::from("emu"),
+        ];
+        for arg in emu_args {
+            args.push(OsString::from(arg));
+        }
+        let out = self.runner.run(&self.adb_bin, &args)?;
+        if out.status_code != 0 {
+            return Err(AdbError::CommandFailed(format!(
+                "adb emu failed ({}): {}",
+                out.status_code,
+                out.stderr.trim()
+            )));
+        }
+        Ok(out.stdout)
+    }
+
     pub fn list_flutter_devices(&self, flutter_bin: &Path) -> Result<Vec<FlutterDevice>, AdbError> {
         let args = vec![OsString::from("devices"), OsString::from("--machine")];
         let out = self.runner.run(flutter_bin, &args)?;

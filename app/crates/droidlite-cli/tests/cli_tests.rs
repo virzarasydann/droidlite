@@ -10,9 +10,12 @@ use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
 use droidlite_cli::{
     build_flutter_run_stream_config, build_linux_kvm_enable_script, build_sdk_emulator_args,
     compute_sdk_emulator_resources, detect_sdk_image_info, diagnose_linux_kvm, find_base_image_in,
-    find_qemu_binary_in, format_sdk_boot_failure_hint, is_android_sdk_internal_qemu,
-    parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
-    SdkAvdSpec, SdkGpuMode, SdkResourcePlan,
+    find_qemu_binary_in, format_sdk_boot_failure_hint, invalidate_sdk_snapshot,
+    is_android_sdk_internal_qemu, parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line,
+    sdk_avd_dir, sdk_boot_timeout_secs, sdk_snapshot_is_valid, should_recover_scrcpy_server,
+    write_sdk_snapshot_fingerprint,
+    AccelDiagnosis, DroidLiteApp, SdkAvdSpec, SdkGpuMode, SdkResourcePlan, SdkSnapshotMode,
+    SDK_READY_SNAPSHOT_NAME,
 };
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
@@ -339,6 +342,7 @@ fn prepare_flutter_session_applies_tuning_reverses_and_waits_for_flutter() {
             ok(""), // verifier_verify_adb_installs 0
             ok(""), // package_verifier_enable 0
             ok(""), // anr_show_background 0
+            ok(""), // wm dismiss-keyguard
             ok(""), // reverse 3000
             ok(r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#),
         ])),
@@ -518,6 +522,7 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
         height: 1280,
         dpi: 320,
         console_port: 5554,
+        snapshot_mode: SdkSnapshotMode::ColdBootNoSnapshot,
     };
     let avd_dir = prepare_sdk_avd(&spec).unwrap();
     let cfg = fs::read_to_string(avd_dir.join("config.ini")).unwrap();
@@ -525,11 +530,14 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     assert!(cfg.contains("image.sysdir.1=system-images/android-33/default/x86_64/"));
     assert!(cfg.contains("vm.heapSize=384"));
     assert!(cfg.contains("hw.gpu.mode=auto"));
+    assert!(cfg.contains("fastboot.forceColdBoot=yes"));
     assert!(cfg.contains("hw.gps=no"));
     assert!(cfg.contains("hw.sensors.proximity=no"));
     assert!(cfg.contains("hw.sensors.orientation=no"));
     assert!(cfg.contains("hw.sensors.magnetic_field=no"));
     assert!(cfg.contains("hw.sensors.temperature=no"));
+    let qb = fs::read_to_string(avd_dir.join("quickbootChoice.ini")).unwrap();
+    assert!(qb.contains("saveOnExit = false"));
 
     let args = build_sdk_emulator_args(&spec);
     assert!(args.contains(&"-no-window".to_string()));
@@ -543,6 +551,88 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     assert!(args.windows(2).any(|w| w == ["-camera-back", "none"]));
     assert!(args.windows(2).any(|w| w == ["-camera-front", "none"]));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sdk_snapshot_modes_prepare_avd_and_args_properly() {
+    let (root, _paths) = unique_paths("sdk-snap-modes");
+    let mut spec = SdkAvdSpec {
+        avd_name: "droidlite_default".to_string(),
+        sdk_root: root.join("sdk"),
+        avd_home: root.join("avd"),
+        api_target: "android-33".to_string(),
+        sysdir_rel: "system-images/android-33/default/x86_64/".to_string(),
+        tag_id: "default".to_string(),
+        ram_mb: 1536,
+        vcpus: 2,
+        vm_heap_mb: 256,
+        gpu_mode: SdkGpuMode::Auto,
+        width: 720,
+        height: 1280,
+        dpi: 320,
+        console_port: 5554,
+        snapshot_mode: SdkSnapshotMode::ColdBootSaveReady,
+    };
+
+    let avd_dir = prepare_sdk_avd(&spec).unwrap();
+    let cfg = fs::read_to_string(avd_dir.join("config.ini")).unwrap();
+    assert!(cfg.contains("fastboot.forceColdBoot=no"));
+    let qb = fs::read_to_string(avd_dir.join("quickbootChoice.ini")).unwrap();
+    assert_eq!(qb, "saveOnExit = false\n");
+    let cold_save_args = build_sdk_emulator_args(&spec);
+    assert!(cold_save_args.contains(&"-no-snapshot-load".to_string()));
+    assert!(!cold_save_args.contains(&"-no-snapshot-save".to_string()));
+    assert!(!cold_save_args.contains(&"-snapshot".to_string()));
+
+    spec.snapshot_mode = SdkSnapshotMode::LoadNamed(SDK_READY_SNAPSHOT_NAME.to_string());
+    let avd_dir_load = prepare_sdk_avd(&spec).unwrap();
+    assert_eq!(avd_dir_load, sdk_avd_dir(&spec));
+    let load_cfg = fs::read_to_string(avd_dir_load.join("config.ini")).unwrap();
+    assert!(load_cfg.contains("fastboot.forceColdBoot=no"));
+    let load_args = build_sdk_emulator_args(&spec);
+    assert!(load_args
+        .windows(2)
+        .any(|w| w == ["-snapshot", SDK_READY_SNAPSHOT_NAME]));
+    assert!(load_args.contains(&"-no-snapshot-save".to_string()));
+    assert!(!load_args.contains(&"-no-snapshot-load".to_string()));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sdk_snapshot_fingerprint_validation_and_invalidation() {
+    let (root, _paths) = unique_paths("sdk-snap-fp");
+    let avd_dir = root.join("droidlite_default.avd");
+    let snap_dir = avd_dir.join("snapshots").join(SDK_READY_SNAPSHOT_NAME);
+    fs::create_dir_all(&snap_dir).unwrap();
+
+    // Missing snapshot.pb must return false and refuse writing fingerprint.
+    assert!(!sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1"));
+    assert!(write_sdk_snapshot_fingerprint(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1").is_err());
+
+    fs::write(snap_dir.join("snapshot.pb"), b"proto").unwrap();
+    assert!(!sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1"));
+
+    write_sdk_snapshot_fingerprint(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1").unwrap();
+    assert!(sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1"));
+    assert!(!sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp2"));
+
+    invalidate_sdk_snapshot(&avd_dir, SDK_READY_SNAPSHOT_NAME);
+    assert!(!snap_dir.exists());
+    assert!(!sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, "fp1"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sdk_boot_timeout_secs_uses_defaults_and_clamps_env_override() {
+    assert_eq!(sdk_boot_timeout_secs(false, None), 360);
+    assert_eq!(sdk_boot_timeout_secs(true, None), 60);
+    assert_eq!(sdk_boot_timeout_secs(false, Some("420")), 420);
+    assert_eq!(sdk_boot_timeout_secs(true, Some("90")), 90);
+    assert_eq!(sdk_boot_timeout_secs(false, Some("10")), 360);
+    assert_eq!(sdk_boot_timeout_secs(false, Some("5000")), 1800);
+    assert_eq!(sdk_boot_timeout_secs(true, Some("invalid")), 60);
 }
 
 #[test]
@@ -626,4 +716,13 @@ fn flutter_run_stream_config_and_gpu_failure_hints_match_smooth_defaults() {
 
     assert!(format_sdk_boot_failure_hint(true).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
     assert!(format_sdk_boot_failure_hint(false).contains("DROIDLITE_SDK_GPU=swiftshader_indirect"));
+}
+
+#[test]
+fn should_recover_scrcpy_server_triggers_on_dead_server_or_repeated_reconnects() {
+    assert!(!should_recover_scrcpy_server(true, true, None));
+    assert!(!should_recover_scrcpy_server(true, false, Some(10)));
+    assert!(should_recover_scrcpy_server(false, false, None));
+    assert!(!should_recover_scrcpy_server(false, true, Some(2)));
+    assert!(should_recover_scrcpy_server(false, true, Some(4)));
 }

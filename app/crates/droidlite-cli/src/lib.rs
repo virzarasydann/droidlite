@@ -4,8 +4,10 @@ pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
 pub use sdk_emulator::{
-    build_sdk_emulator_args, compute_sdk_emulator_resources, prepare_sdk_avd, SdkAvdSpec,
-    SdkEmulatorProcess, SdkGpuMode, SdkResourcePlan,
+    build_sdk_emulator_args, compute_sdk_emulator_resources, invalidate_sdk_snapshot,
+    prepare_sdk_avd, sdk_avd_dir, sdk_boot_timeout_secs, sdk_snapshot_is_valid,
+    write_sdk_snapshot_fingerprint, SdkAvdSpec, SdkEmulatorProcess, SdkGpuMode, SdkResourcePlan,
+    SdkSnapshotMode, SDK_READY_SNAPSHOT_NAME,
 };
 pub use setup::{
     build_linux_kvm_enable_script, detect_sdk_image_info, diagnose_linux_kvm, discover_sdk_roots,
@@ -643,7 +645,8 @@ pub fn run_from_env() -> i32 {
             );
             if let Ok(mut slot) = sdk_emu_holder.lock() {
                 if let Some(mut emu) = slot.take() {
-                    emu.stop();
+                    let adb_bin = find_adb_binary(None).ok();
+                    emu.stop_gracefully(adb_bin.as_deref());
                 }
             }
             if let Ok(mut slot) = auto_app.lock() {
@@ -1467,7 +1470,7 @@ fn try_connect_or_boot_vm(
                     "[WARN] VERY LOW HOST RAM - SYSTEM UI MAY LAG",
                 );
             }
-            let avd_spec = SdkAvdSpec {
+            let base_spec = SdkAvdSpec {
                 avd_name: format!("droidlite_{}", cfg.name),
                 sdk_root: img_info.sdk_root,
                 avd_home: paths.data_root.join("avd"),
@@ -1482,183 +1485,309 @@ fn try_connect_or_boot_vm(
                 height: cfg.display.height,
                 dpi: cfg.display.dpi,
                 console_port: 5554,
+                snapshot_mode: SdkSnapshotMode::ColdBootSaveReady,
             };
+            let avd_dir = sdk_avd_dir(&base_spec);
+            let fingerprint = base_spec.snapshot_fingerprint();
+            let timeout_env = std::env::var("DROIDLITE_BOOT_TIMEOUT_SECS").ok();
+
             // Stop any stale emulator left from a prior attempt before spawning on port 5554.
             if let Ok(mut slot) = sdk_emu_arc.lock() {
                 if let Some(mut old) = slot.take() {
-                    old.stop();
+                    old.stop_gracefully(Some(&adb_bin));
                 }
             }
-            if let Some(ref l) = logger {
-                l.log(&format!(
-                    "[CMD] {} {}",
-                    emu_bin.display(),
-                    build_sdk_emulator_args(&avd_spec).join(" ")
+            if adb.list_devices().ok().is_some_and(|devs| {
+                devs.iter()
+                    .any(|(s, st)| s == "emulator-5554" && *st == AdbDeviceState::Offline)
+            }) {
+                log_line(
+                    &status_arc,
+                    logger.as_deref(),
+                    "[WARN] CLEANING STALE OFFLINE emulator-5554",
+                );
+                let _ = adb.emu_command("emulator-5554", &["kill"]);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+
+            let mut modes_to_try = Vec::new();
+            if sdk_snapshot_is_valid(&avd_dir, SDK_READY_SNAPSHOT_NAME, &fingerprint) {
+                modes_to_try.push(SdkSnapshotMode::LoadNamed(
+                    SDK_READY_SNAPSHOT_NAME.to_string(),
                 ));
             }
-            if let Ok(mut st) = status_arc.lock() {
-                st.setup_phase = SetupPhase::Running {
-                    step: 5,
-                    total: 5,
-                    progress_pct: Some(25),
-                    current_action: format!("Booting SDK emulator ({} MB RAM)...", plan.ram_mb),
-                    download_target: None,
+            modes_to_try.push(SdkSnapshotMode::ColdBootSaveReady);
+
+            let total_attempts = modes_to_try.len();
+            for (attempt_idx, snapshot_mode) in modes_to_try.into_iter().enumerate() {
+                let is_snapshot = matches!(snapshot_mode, SdkSnapshotMode::LoadNamed(_));
+                let has_fallback = attempt_idx + 1 < total_attempts;
+                let mut avd_spec = base_spec.clone();
+                avd_spec.snapshot_mode = snapshot_mode;
+                let boot_timeout_secs =
+                    sdk_boot_timeout_secs(is_snapshot, timeout_env.as_deref());
+                let poll_interval = if is_snapshot {
+                    std::time::Duration::from_secs(1)
+                } else {
+                    std::time::Duration::from_secs(2)
                 };
-                st.vm_state_label = format!("Booting Android ({} MB RAM)...", plan.ram_mb);
-                st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
-            }
-            if let Some(ref l) = logger {
-                l.log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
-            }
-            let st_log = Arc::clone(&status_arc);
-            let lg_vm = logger.clone();
-            match SdkEmulatorProcess::spawn(&emu_bin, &avd_spec, move |line| {
-                log_line(&st_log, lg_vm.as_deref(), &line);
-            }) {
-                Ok(emu) => {
-                    let emu_serial = emu.serial();
-                    if let Ok(mut slot) = sdk_emu_arc.lock() {
-                        *slot = Some(emu);
-                    }
-                    push_phase_log(
-                        &status_arc,
-                        logger.as_deref(),
-                        &format!("[WAIT] BOOTING {emu_serial}..."),
-                    );
-                    let status_diag = Arc::clone(&status_arc);
-                    let logger_diag = logger.clone();
-                    match droidlite_adb::wait_for_boot_completed_with_diagnostics(
-                        &adb,
-                        &emu_serial,
-                        std::time::Duration::from_secs(180),
-                        std::time::Duration::from_secs(1),
-                        std::time::Duration::from_secs(10),
-                        || {
-                            if let Ok(mut slot) = sdk_emu_arc.lock() {
-                                if let Some(emu) = slot.as_mut() {
-                                    if let Some(code) = emu.try_exit_code() {
-                                        return Err(format!(
-                                            "SDK emulator exited early with code {code}"
-                                        ));
+                let diag_interval = std::time::Duration::from_secs(15);
+
+                if let Some(ref l) = logger {
+                    l.log(&format!(
+                        "[CMD] {} {}",
+                        emu_bin.display(),
+                        build_sdk_emulator_args(&avd_spec).join(" ")
+                    ));
+                }
+                if let Ok(mut st) = status_arc.lock() {
+                    let action = if is_snapshot {
+                        "Quick booting from snapshot...".to_string()
+                    } else {
+                        format!("Booting SDK emulator ({} MB RAM)...", plan.ram_mb)
+                    };
+                    st.setup_phase = SetupPhase::Running {
+                        step: 5,
+                        total: 5,
+                        progress_pct: Some(25),
+                        current_action: action,
+                        download_target: None,
+                    };
+                    st.vm_state_label = if is_snapshot {
+                        "Quick booting Android...".to_string()
+                    } else {
+                        format!("Booting Android ({} MB RAM)...", plan.ram_mb)
+                    };
+                    st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
+                }
+                if let Some(ref l) = logger {
+                    l.log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
+                }
+                let st_log = Arc::clone(&status_arc);
+                let lg_vm = logger.clone();
+                match SdkEmulatorProcess::spawn(&emu_bin, &avd_spec, move |line| {
+                    log_line(&st_log, lg_vm.as_deref(), &line);
+                }) {
+                    Ok(emu) => {
+                        let emu_serial = emu.serial();
+                        if let Ok(mut slot) = sdk_emu_arc.lock() {
+                            *slot = Some(emu);
+                        }
+                        let wait_msg = if is_snapshot {
+                            format!("[WAIT] QUICK BOOTING {emu_serial} FROM SNAPSHOT...")
+                        } else {
+                            format!("[WAIT] COLD BOOTING {emu_serial} (first boot may take 2-4 min)...")
+                        };
+                        push_phase_log(&status_arc, logger.as_deref(), &wait_msg);
+                        let status_diag = Arc::clone(&status_arc);
+                        let logger_diag = logger.clone();
+                        match droidlite_adb::wait_for_boot_completed_with_diagnostics(
+                            &adb,
+                            &emu_serial,
+                            std::time::Duration::from_secs(boot_timeout_secs),
+                            poll_interval,
+                            diag_interval,
+                            || {
+                                if let Ok(mut slot) = sdk_emu_arc.lock() {
+                                    if let Some(emu) = slot.as_mut() {
+                                        if let Some(code) = emu.try_exit_code() {
+                                            return Err(format!(
+                                                "SDK emulator exited early with code {code}"
+                                            ));
+                                        }
                                     }
                                 }
-                            }
-                            Ok(())
-                        },
-                        |diag_line| {
-                            push_phase_log(&status_diag, logger_diag.as_deref(), &diag_line);
-                        },
-                    ) {
-                        Ok(()) => {
-                            push_phase_log(
-                                &status_arc,
-                                logger.as_deref(),
-                                "[WAIT] SETTLING SYSTEM UI...",
-                            );
-                            let _ = droidlite_adb::wait_for_system_ui_ready(
-                                &adb,
-                                &emu_serial,
-                                std::time::Duration::from_secs(15),
-                                std::time::Duration::from_millis(500),
-                            );
-                            let _ = droidlite_adb::apply_flutter_performance_tuning(
-                                &adb,
-                                &emu_serial,
-                            );
-                            connected_serial = Some(emu_serial);
-                        }
-                        Err(e) => {
-                            let exit_code = sdk_emu_arc.lock().ok().and_then(|mut s| {
-                                s.as_mut().and_then(|emu| emu.try_exit_code())
-                            });
-                            let diag = droidlite_adb::collect_boot_diagnostics(&adb, &emu_serial);
-                            let summary = format!(
-                                "[DIAG] ADB={} BOOT={} ANIM={} SF={}",
-                                diag.device_state,
-                                diag.sys_boot_completed,
-                                diag.bootanim,
-                                diag.surfaceflinger
-                            );
-                            let top_errs = diag.highlight_error_lines(3);
-                            let is_timeout =
-                                matches!(e, droidlite_adb::AdbError::BootTimeout { .. });
-                            let next_step = format_sdk_boot_failure_hint(is_timeout);
-                            let tag = if is_timeout {
-                                "BOOT TIMEOUT"
-                            } else {
-                                "EMULATOR EXITED"
-                            };
-                            if let Some(code) = exit_code {
-                                log_line(
+                                Ok(())
+                            },
+                            |diag_line| {
+                                push_phase_log(&status_diag, logger_diag.as_deref(), &diag_line);
+                            },
+                        ) {
+                            Ok(()) => {
+                                push_phase_log(
                                     &status_arc,
                                     logger.as_deref(),
-                                    &format!("[DIAG] EMULATOR_EXIT_CODE={code}"),
+                                    "[WAIT] SETTLING SYSTEM UI...",
                                 );
-                            }
-                            log_line(&status_arc, logger.as_deref(), &summary);
-                            for err_line in &top_errs {
-                                log_line(
-                                    &status_arc,
-                                    logger.as_deref(),
-                                    &format!("[DIAG] {err_line}"),
+                                let _ = droidlite_adb::wait_for_system_ui_ready(
+                                    &adb,
+                                    &emu_serial,
+                                    std::time::Duration::from_secs(20),
+                                    std::time::Duration::from_millis(500),
                                 );
-                            }
-                            log_line(
-                                &status_arc,
-                                logger.as_deref(),
-                                &format!("[ERR] {tag}: {e}"),
-                            );
-                            if let Some(ref l) = logger {
-                                let mut full_report = diag.format_full_report();
-                                if let Some(code) = exit_code {
-                                    full_report =
-                                        format!("emulator_exit_code={code}\n{full_report}");
+                                let _ = droidlite_adb::apply_flutter_performance_tuning(
+                                    &adb,
+                                    &emu_serial,
+                                );
+                                if !is_snapshot {
+                                    push_phase_log(
+                                        &status_arc,
+                                        logger.as_deref(),
+                                        "[WAIT] SAVING QUICK BOOT SNAPSHOT...",
+                                    );
+                                    match adb.emu_command(
+                                        &emu_serial,
+                                        &["avd", "snapshot", "save", SDK_READY_SNAPSHOT_NAME],
+                                    ) {
+                                        Ok(out) => {
+                                            match write_sdk_snapshot_fingerprint(
+                                                &avd_dir,
+                                                SDK_READY_SNAPSHOT_NAME,
+                                                &fingerprint,
+                                            ) {
+                                                Ok(()) => {
+                                                    log_line(
+                                                        &status_arc,
+                                                        logger.as_deref(),
+                                                        "[OK] QUICK BOOT SNAPSHOT SAVED (next launch ~15s)",
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    let detail = out.trim();
+                                                    let msg = if detail.is_empty() {
+                                                        format!("[WARN] QUICK BOOT SNAPSHOT SKIPPED: {err}")
+                                                    } else {
+                                                        format!("[WARN] QUICK BOOT SNAPSHOT SKIPPED: {err} ({detail})")
+                                                    };
+                                                    log_line(&status_arc, logger.as_deref(), &msg);
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            log_line(
+                                                &status_arc,
+                                                logger.as_deref(),
+                                                &format!("[WARN] QUICK BOOT SNAPSHOT SKIPPED: {err}"),
+                                            );
+                                        }
+                                    }
                                 }
-                                if l.write_artifact("boot-diagnostics.log", &full_report).is_ok() {
+                                connected_serial = Some(emu_serial);
+                                break;
+                            }
+                            Err(e) => {
+                                if is_snapshot && has_fallback {
+                                    if let Ok(mut slot) = sdk_emu_arc.lock() {
+                                        if let Some(mut old) = slot.take() {
+                                            old.stop_gracefully(Some(&adb_bin));
+                                        }
+                                    }
+                                    invalidate_sdk_snapshot(&avd_dir, SDK_READY_SNAPSHOT_NAME);
                                     log_line(
                                         &status_arc,
-                                        None,
-                                        &format!("[LOG] SAVED: {}", l.session_dir().display()),
+                                        logger.as_deref(),
+                                        &format!(
+                                            "[WARN] SNAPSHOT BOOT FAILED ({e}) - RETRYING CLEAN COLD BOOT..."
+                                        ),
+                                    );
+                                    continue;
+                                }
+                                let exit_code = sdk_emu_arc.lock().ok().and_then(|mut s| {
+                                    s.as_mut().and_then(|emu| emu.try_exit_code())
+                                });
+                                let diag =
+                                    droidlite_adb::collect_boot_diagnostics(&adb, &emu_serial);
+                                let summary = format!(
+                                    "[DIAG] ADB={} BOOT={} ANIM={} SF={}",
+                                    diag.device_state,
+                                    diag.sys_boot_completed,
+                                    diag.bootanim,
+                                    diag.surfaceflinger
+                                );
+                                let top_errs = diag.highlight_error_lines(3);
+                                let is_timeout =
+                                    matches!(e, droidlite_adb::AdbError::BootTimeout { .. });
+                                let next_step = format_sdk_boot_failure_hint(is_timeout);
+                                let tag = if is_timeout {
+                                    "BOOT TIMEOUT"
+                                } else {
+                                    "EMULATOR EXITED"
+                                };
+                                if let Some(code) = exit_code {
+                                    log_line(
+                                        &status_arc,
+                                        logger.as_deref(),
+                                        &format!("[DIAG] EMULATOR_EXIT_CODE={code}"),
                                     );
                                 }
+                                log_line(&status_arc, logger.as_deref(), &summary);
+                                for err_line in &top_errs {
+                                    log_line(
+                                        &status_arc,
+                                        logger.as_deref(),
+                                        &format!("[DIAG] {err_line}"),
+                                    );
+                                }
+                                log_line(
+                                    &status_arc,
+                                    logger.as_deref(),
+                                    &format!("[ERR] {tag}: {e}"),
+                                );
+                                if let Some(ref l) = logger {
+                                    let mut full_report = diag.format_full_report();
+                                    if let Some(code) = exit_code {
+                                        full_report =
+                                            format!("emulator_exit_code={code}\n{full_report}");
+                                    }
+                                    if l.write_artifact("boot-diagnostics.log", &full_report)
+                                        .is_ok()
+                                    {
+                                        log_line(
+                                            &status_arc,
+                                            None,
+                                            &format!("[LOG] SAVED: {}", l.session_dir().display()),
+                                        );
+                                    }
+                                }
+                                log_line(
+                                    &status_arc,
+                                    logger.as_deref(),
+                                    &format!("[NEXT] {next_step}"),
+                                );
+                                if let Ok(mut st) = status_arc.lock() {
+                                    st.setup_phase = SetupPhase::ActionRequired {
+                                        next_step: next_step.to_string(),
+                                    };
+                                }
+                                if let Ok(mut slot) = sdk_emu_arc.lock() {
+                                    if let Some(mut old) = slot.take() {
+                                        old.stop_gracefully(Some(&adb_bin));
+                                    }
+                                }
+                                return;
                             }
+                        }
+                    }
+                    Err(e) => {
+                        if is_snapshot && has_fallback {
+                            invalidate_sdk_snapshot(&avd_dir, SDK_READY_SNAPSHOT_NAME);
                             log_line(
                                 &status_arc,
                                 logger.as_deref(),
-                                &format!("[NEXT] {next_step}"),
+                                &format!(
+                                    "[WARN] SNAPSHOT LAUNCH FAILED ({e}) - RETRYING CLEAN COLD BOOT..."
+                                ),
                             );
-                            if let Ok(mut st) = status_arc.lock() {
-                                st.setup_phase = SetupPhase::ActionRequired {
-                                    next_step: next_step.to_string(),
-                                };
-                            }
-                            if let Ok(mut slot) = sdk_emu_arc.lock() {
-                                if let Some(mut old) = slot.take() {
-                                    old.stop();
-                                }
-                            }
-                            return;
+                            continue;
                         }
+                        let next_step = format_sdk_boot_failure_hint(false);
+                        log_line(
+                            &status_arc,
+                            logger.as_deref(),
+                            &format!("[ERR] EMULATOR START FAILED: {e}"),
+                        );
+                        log_line(
+                            &status_arc,
+                            logger.as_deref(),
+                            &format!("[NEXT] {next_step}"),
+                        );
+                        if let Ok(mut st) = status_arc.lock() {
+                            st.setup_phase = SetupPhase::ActionRequired {
+                                next_step: next_step.to_string(),
+                            };
+                        }
+                        return;
                     }
-                }
-                Err(e) => {
-                    let next_step = format_sdk_boot_failure_hint(false);
-                    log_line(
-                        &status_arc,
-                        logger.as_deref(),
-                        &format!("[ERR] EMULATOR START FAILED: {e}"),
-                    );
-                    log_line(
-                        &status_arc,
-                        logger.as_deref(),
-                        &format!("[NEXT] {next_step}"),
-                    );
-                    if let Ok(mut st) = status_arc.lock() {
-                        st.setup_phase = SetupPhase::ActionRequired {
-                            next_step: next_step.to_string(),
-                        };
-                    }
-                    return;
                 }
             }
         } else if upstream_qemu.is_some() {
@@ -1732,14 +1861,23 @@ fn try_connect_or_boot_vm(
             st.vm_state_label = "Android VM live".to_string();
             st.setup_hint = format!("flutter run -d {live_serial} --no-enable-impeller");
             st.setup_phase = SetupPhase::CompletedReady;
-            st.push_log(format!("[DONE] CONNECTED: {live_serial}"));
-            st.push_log("[STREAM] ATTACHING LIVE DISPLAY...");
         }
+        log_line(
+            &status_arc,
+            logger.as_deref(),
+            &format!("[DONE] CONNECTED: {live_serial}"),
+        );
+        log_line(
+            &status_arc,
+            logger.as_deref(),
+            "[STREAM] ATTACHING LIVE DISPLAY...",
+        );
 
         // Launch scrcpy-server v2.7 (deadlock-free control handshake) FIRST, wait briefly
         // for it to bind `localabstract:scrcpy`, and only then attach ScrcpyStreamHandle.
         let mut scrcpy_started = false;
-        if let Some(jar_path) = find_scrcpy_server_jar(&paths.data_root) {
+        let scrcpy_jar_opt = find_scrcpy_server_jar(&paths.data_root);
+        if let Some(jar_path) = scrcpy_jar_opt.clone() {
             let display_cfg =
                 DisplayConfig::for_flutter_smooth(live_serial.clone(), cfg.stream_port, jar_path);
             match start_scrcpy_session(&adb, &display_cfg) {
@@ -1759,25 +1897,35 @@ fn try_connect_or_boot_vm(
                                 *slot = Some(proc_h);
                             }
                             scrcpy_started = true;
-                            if let Ok(mut st) = status_arc.lock() {
-                                st.push_log("[OK] SCRCPY-SERVER STARTED");
-                            }
+                            log_line(
+                                &status_arc,
+                                logger.as_deref(),
+                                "[OK] SCRCPY-SERVER STARTED",
+                            );
                         }
                         Err(e) => {
-                            if let Ok(mut st) = status_arc.lock() {
-                                st.push_log(format!("[WARN] SCRCPY LAUNCH: {e}"));
-                            }
+                            log_line(
+                                &status_arc,
+                                logger.as_deref(),
+                                &format!("[WARN] SCRCPY LAUNCH: {e}"),
+                            );
                         }
                     }
                 }
                 Err(e) => {
-                    if let Ok(mut st) = status_arc.lock() {
-                        st.push_log(format!("[WARN] SCRCPY SETUP: {e}"));
-                    }
+                    log_line(
+                        &status_arc,
+                        logger.as_deref(),
+                        &format!("[WARN] SCRCPY SETUP: {e}"),
+                    );
                 }
             }
-        } else if let Ok(mut st) = status_arc.lock() {
-            st.push_log("[WARN] SCRCPY JAR MISSING - USING FALLBACK");
+        } else {
+            log_line(
+                &status_arc,
+                logger.as_deref(),
+                "[WARN] SCRCPY JAR MISSING - USING FALLBACK",
+            );
         }
 
         if scrcpy_started {
@@ -1797,27 +1945,113 @@ fn try_connect_or_boot_vm(
             *slot = Some(Arc::clone(&stream_handle));
         }
 
-        // Gentle ADB screencap fallback: waits 8s for real H.264, yields immediately once H.264
-        // is live, and throttles to 350ms so SurfaceFlinger never starves into an ANR dialog.
+        // Auto-recovery supervisor: restarts scrcpy-server and re-applies `adb forward`
+        // if the guest process exits or the host adb forward drops mid-session.
+        if let Some(rec_jar) = scrcpy_jar_opt {
+            let adb_rec_bin = adb_bin.clone();
+            let serial_rec = live_serial.clone();
+            let stream_rec = Arc::clone(&stream_handle);
+            let scrcpy_rec = Arc::clone(&scrcpy_arc);
+            let status_rec = Arc::clone(&status_arc);
+            let logger_rec = logger.clone();
+            let stream_port_rec = cfg.stream_port;
+            std::thread::spawn(move || {
+                let init_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while stream_rec.is_running() && std::time::Instant::now() < init_deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let adb_rec = AdbClient::new(adb_rec_bin.clone(), OsCommandRunner);
+                let rec_cfg = DisplayConfig::for_flutter_smooth(
+                    serial_rec.clone(),
+                    stream_port_rec,
+                    rec_jar,
+                );
+                while stream_rec.is_running() {
+                    let h264_live = stream_rec.is_h264_live();
+                    let server_running = scrcpy_rec
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.as_mut().map(|p| p.is_running()))
+                        .unwrap_or(false);
+                    let reconnect_attempt = match stream_rec.state() {
+                        droidlite_display::StreamState::Reconnecting { attempt, .. } => {
+                            Some(attempt)
+                        }
+                        _ => None,
+                    };
+                    if should_recover_scrcpy_server(h264_live, server_running, reconnect_attempt) {
+                        if adb_rec.device_state(&serial_rec).ok() != Some(AdbDeviceState::Device) {
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            continue;
+                        }
+                        if let Ok(session) = start_scrcpy_session(&adb_rec, &rec_cfg) {
+                            if let Ok(mut slot) = scrcpy_rec.lock() {
+                                if let Some(mut old) = slot.take() {
+                                    old.stop();
+                                }
+                            }
+                            let log_arc = Arc::clone(&status_rec);
+                            let lg_sc = logger_rec.clone();
+                            if let Ok(proc_h) = ScrcpyServerProcess::spawn_with_logs(
+                                &adb_rec_bin,
+                                &serial_rec,
+                                &session.launch_args,
+                                move |line| {
+                                    log_line(&log_arc, lg_sc.as_deref(), &line);
+                                },
+                            ) {
+                                if let Ok(mut slot) = scrcpy_rec.lock() {
+                                    *slot = Some(proc_h);
+                                }
+                                log_line(
+                                    &status_rec,
+                                    logger_rec.as_deref(),
+                                    "[STREAM] AUTO-RECOVERED SCRCPY-SERVER",
+                                );
+                            }
+                        }
+                        let cool_deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(6);
+                        while stream_rec.is_running() && std::time::Instant::now() < cool_deadline {
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                        }
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            });
+        }
+
+        // Gentle ADB screencap fallback: waits 20s for real H.264, yields immediately once H.264
+        // is live, and throttles to 500ms so SurfaceFlinger never starves into an ANR dialog.
         let adb_cap = adb_bin.clone();
         let serial_cap = live_serial.clone();
         let stream_cap = Arc::clone(&stream_handle);
         let status_cap = Arc::clone(&status_arc);
+        let logger_cap = logger.clone();
         std::thread::spawn(move || {
-            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while std::time::Instant::now() < wait_deadline {
                 if !stream_cap.is_running() || stream_cap.is_h264_live() {
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            if !stream_cap.is_running() || stream_cap.is_h264_live() {
-                return;
-            }
-            if let Ok(mut st) = status_cap.lock() {
-                st.push_log("[STREAM] LIVE ADB SCREENCAP FALLBACK ON");
-            }
-            while stream_cap.is_running() && !stream_cap.is_h264_live() {
+            let mut logged_on = false;
+            while stream_cap.is_running() {
+                if stream_cap.is_h264_live() {
+                    logged_on = false;
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+                if !logged_on {
+                    log_line(
+                        &status_cap,
+                        logger_cap.as_deref(),
+                        "[STREAM] LIVE ADB SCREENCAP FALLBACK ON",
+                    );
+                    logged_on = true;
+                }
                 let mut cmd = std::process::Command::new(&adb_cap);
                 #[cfg(windows)]
                 {
@@ -1832,7 +2066,7 @@ fn try_connect_or_boot_vm(
                         }
                     }
                 }
-                std::thread::sleep(std::time::Duration::from_millis(350));
+                std::thread::sleep(std::time::Duration::from_millis(500));
             }
         });
     }
@@ -1846,9 +2080,17 @@ pub fn build_flutter_run_stream_config(
     DisplayConfig::for_flutter_smooth(serial.to_string(), stream_port, server_jar)
 }
 
+pub fn should_recover_scrcpy_server(
+    h264_live: bool,
+    server_running: bool,
+    reconnect_attempt: Option<u32>,
+) -> bool {
+    !h264_live && (!server_running || reconnect_attempt.is_some_and(|a| a >= 4))
+}
+
 pub fn format_sdk_boot_failure_hint(is_timeout: bool) -> &'static str {
     if is_timeout {
-        "Check log or try DROIDLITE_SDK_GPU=swiftshader_indirect"
+        "Check log or set DROIDLITE_BOOT_TIMEOUT_SECS / DROIDLITE_SDK_GPU=swiftshader_indirect"
     } else {
         "Check SDK emulator or try DROIDLITE_SDK_GPU=swiftshader_indirect"
     }

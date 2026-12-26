@@ -524,6 +524,9 @@ fn apply_flutter_performance_tuning_includes_stay_on_and_skiagl() {
     assert!(joined
         .iter()
         .any(|c| c.contains("settings put secure anr_show_background 0")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("wm dismiss-keyguard")));
 }
 
 #[test]
@@ -626,11 +629,12 @@ fn apply_flutter_performance_tuning_ignores_optional_setting_failures() {
         fail(),                    // verifier_verify_adb_installs
         fail(),                    // package_verifier_enable
         fail(),                    // anr_show_background
+        fail(),                    // wm dismiss-keyguard
     ]);
     let client = AdbClient::new(PathBuf::from("adb"), runner);
     apply_flutter_performance_tuning(&client, "emulator-5554").unwrap();
     let calls = client.runner().calls.borrow();
-    assert_eq!(calls.len(), 9);
+    assert_eq!(calls.len(), 10);
 }
 
 #[test]
@@ -695,4 +699,27 @@ fn connect_with_retry_succeeds_after_initial_disconnected_attempt() {
         .connect_with_retry(5555, 3, Duration::from_millis(5))
         .unwrap();
     assert_eq!(state, AdbDeviceState::Device);
+}
+
+#[test]
+fn emu_command_passes_exact_serial_and_args() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok("OK\n")]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let out = client
+        .emu_command("emulator-5554", &["avd", "snapshot", "save", "droidlite_ready"])
+        .unwrap();
+    assert_eq!(out, "OK\n");
+    let calls = client.runner().calls.borrow();
+    assert_eq!(
+        calls[0].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("emulator-5554"),
+            OsString::from("emu"),
+            OsString::from("avd"),
+            OsString::from("snapshot"),
+            OsString::from("save"),
+            OsString::from("droidlite_ready"),
+        ]
+    );
 }

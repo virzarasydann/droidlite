@@ -3,8 +3,9 @@ pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
 pub use setup::{
-    discover_sdk_roots, find_base_image, find_base_image_in, find_qemu_binary_in, run_auto_setup,
-    SetupSummary,
+    build_linux_kvm_enable_script, diagnose_linux_kvm, discover_sdk_roots, find_base_image,
+    find_base_image_in, find_qemu_binary_in, parse_percent_from_line, run_auto_setup,
+    sanitize_stream_line, try_enable_hardware_accel, AccelDiagnosis, SetupSummary,
 };
 
 use std::path::{Path, PathBuf};
@@ -23,8 +24,8 @@ use droidlite_core::{
 use droidlite_display::{
     build_default_decoder_chain, find_ffmpeg_binary, find_scrcpy_server_jar,
     run_viewer_with_options, start_scrcpy_session, DecoderChain, DisplayConfig,
-    ScrcpyServerProcess, ScrcpyStreamHandle, SoftwareFallbackDecoder, UpdateNotification,
-    ViewerEvent, ViewerOptions, ViewerStatusInfo,
+    ScrcpyServerProcess, ScrcpyStreamHandle, SetupPhase, SoftwareFallbackDecoder,
+    UpdateNotification, ViewerEvent, ViewerOptions, ViewerStatusInfo,
 };
 use droidlite_vmm::QemuHeadlessBackend;
 
@@ -109,6 +110,8 @@ pub enum Command {
     },
     /// Download scrcpy-server, detect/install QEMU, and locate Android 13 x86_64 base image.
     Setup,
+    /// Request OS elevation (pkexec/UAC) to turn on KVM on Linux or WHPX on Windows.
+    EnableAccel,
 }
 
 pub fn find_qemu_binary(data_root: &Path) -> Option<PathBuf> {
@@ -173,7 +176,7 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
     let (vm_state_label, setup_hint) = match (accel_ready, qemu_ready, image_ready) {
         (false, _, _) => (
             "WHPX/KVM disabled".to_string(),
-            "Enable WHPX (Win) or KVM (Linux)".to_string(),
+            "Click button to enable KVM/WHPX".to_string(),
         ),
         (true, false, false) => (
             "Need QEMU + Android image".to_string(),
@@ -199,6 +202,7 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
 
     ViewerStatusInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        is_windows: cfg!(target_os = "windows"),
         accel_ready,
         qemu_ready,
         image_ready,
@@ -223,6 +227,9 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         stream_label,
         vm_state_label,
         setup_hint,
+        default_download_dir: paths.data_root.to_string_lossy().into_owned(),
+        setup_phase: SetupPhase::Idle,
+        setup_logs: Vec::new(),
     }
 }
 
@@ -288,6 +295,7 @@ pub fn run_from_env() -> i32 {
 
             let auto_app: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>> =
                 Arc::new(Mutex::new(None));
+            let setup_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut active_stream: Option<Arc<ScrcpyStreamHandle>> = None;
             let _scrcpy_proc_holder: Arc<Mutex<Option<ScrcpyServerProcess>>> =
                 Arc::new(Mutex::new(None));
@@ -340,8 +348,17 @@ pub fn run_from_env() -> i32 {
                         Box::new(|w, h| build_default_decoder_chain(w, h)),
                     )));
                 }
+                let busy_bg = Arc::clone(&setup_busy);
                 std::thread::spawn(move || {
-                    try_connect_or_boot_vm(paths_bg, cfg_bg, status_bg, app_bg, scrcpy_bg, false);
+                    try_connect_or_boot_vm(
+                        paths_bg,
+                        cfg_bg,
+                        status_bg,
+                        app_bg,
+                        scrcpy_bg,
+                        busy_bg,
+                        false,
+                    );
                 });
             }
 
@@ -379,6 +396,7 @@ pub fn run_from_env() -> i32 {
             let status_setup = Arc::clone(&live_status);
             let app_setup = Arc::clone(&auto_app);
             let scrcpy_setup = Arc::clone(&_scrcpy_proc_holder);
+            let busy_setup = Arc::clone(&setup_busy);
             let viewer_res = run_viewer_with_options(
                 display_cfg,
                 decoder,
@@ -396,8 +414,18 @@ pub fn run_from_env() -> i32 {
                         let st = Arc::clone(&status_setup);
                         let ap = Arc::clone(&app_setup);
                         let sc = Arc::clone(&scrcpy_setup);
+                        let bs = Arc::clone(&busy_setup);
                         std::thread::spawn(move || {
-                            try_connect_or_boot_vm(p, c, st, ap, sc, true);
+                            try_connect_or_boot_vm(p, c, st, ap, sc, bs, true);
+                        });
+                    }
+                    ViewerEvent::EnableAccelOnly => {
+                        let p = paths_setup.clone();
+                        let c = cfg_setup.clone();
+                        let st = Arc::clone(&status_setup);
+                        let bs = Arc::clone(&busy_setup);
+                        std::thread::spawn(move || {
+                            run_enable_accel_only(p, c, st, bs);
                         });
                     }
                     ViewerEvent::InstallUpdate => {
@@ -791,6 +819,153 @@ pub fn run_from_env() -> i32 {
                 }
             }
         }
+        Some(Command::EnableAccel) => {
+            match try_enable_hardware_accel(&mut |msg| println!("[accel] {msg}")) {
+                Ok(true) => 0,
+                Ok(false) => 1,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            }
+        }
+    }
+}
+
+struct BusyGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn push_phase_log(status_arc: &Arc<Mutex<ViewerStatusInfo>>, line: &str) {
+    if let Ok(mut st) = status_arc.lock() {
+        let upper = line.to_ascii_uppercase();
+        for (prefix, step) in [
+            ("[1/5]", 1u8),
+            ("[2/5]", 2u8),
+            ("[3/5]", 3u8),
+            ("[4/5]", 4u8),
+            ("[5/5]", 5u8),
+        ] {
+            if let Some(rest) = upper.strip_prefix(prefix) {
+                st.setup_phase = SetupPhase::Running {
+                    step,
+                    total: 5,
+                    progress_pct: None,
+                    current_action: rest.trim().to_string(),
+                    download_target: None,
+                };
+                st.push_log(line);
+                return;
+            }
+        }
+
+        if let Some(dest) = line.strip_prefix("[TO]").map(str::trim) {
+            if let SetupPhase::Running {
+                download_target, ..
+            } = &mut st.setup_phase
+            {
+                *download_target = Some(dest.to_string());
+            }
+            st.push_log(line);
+            return;
+        }
+
+        if let Some(pct) = parse_percent_from_line(line) {
+            if let SetupPhase::Running { progress_pct, .. } = &mut st.setup_phase {
+                *progress_pct = Some(pct);
+            }
+            st.push_or_update_progress_log(format!("[PROG] {pct}% - {line}"), true);
+            return;
+        }
+
+        st.push_log(line);
+    }
+}
+
+fn run_enable_accel_only(
+    paths: AppPaths,
+    cfg: InstanceConfig,
+    status_arc: Arc<Mutex<ViewerStatusInfo>>,
+    busy_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    if busy_flag
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _busy_guard = BusyGuard(busy_flag);
+
+    if let Ok(mut st) = status_arc.lock() {
+        st.setup_logs.clear();
+        st.setup_phase = SetupPhase::Running {
+            step: 1,
+            total: 1,
+            progress_pct: None,
+            current_action: "Checking / enabling KVM or WHPX...".to_string(),
+            download_target: None,
+        };
+        st.push_log("[RUN] CHECKING HARDWARE VIRTUALIZATION...");
+    }
+
+    let status_prog = Arc::clone(&status_arc);
+    let res = try_enable_hardware_accel(&mut |msg| {
+        if let Ok(mut st) = status_prog.lock() {
+            st.push_log(msg);
+            st.vm_state_label = msg.to_string();
+        }
+    });
+
+    let probe = SystemHostProbe;
+    let refreshed = build_status_info(&paths, &cfg, &probe);
+    if let Ok(mut st) = status_arc.lock() {
+        let prev_logs = st.setup_logs.clone();
+        *st = refreshed;
+        st.setup_logs = prev_logs;
+        match res {
+            Ok(true) => {
+                st.setup_phase = SetupPhase::Idle;
+                st.push_log("[DONE] HARDWARE ACCEL READY!");
+            }
+            Ok(false) => {
+                let next_step = specific_accel_next_step();
+                st.setup_phase = SetupPhase::ActionRequired {
+                    next_step: next_step.to_string(),
+                };
+                st.setup_hint = next_step.to_string();
+                st.push_log(format!("[NEXT] {next_step}"));
+            }
+            Err(e) => {
+                st.push_log(format!("[ERR] {e}"));
+                st.setup_phase = SetupPhase::ActionRequired {
+                    next_step: "Check KVM/WHPX settings".to_string(),
+                };
+            }
+        }
+    }
+}
+
+fn specific_accel_next_step() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Enable WHPX in Windows Features"
+    } else {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let exists = Path::new("/dev/kvm").exists();
+        let rw = SystemHostProbe.has_kvm();
+        match diagnose_linux_kvm(&cpuinfo, exists, rw) {
+            AccelDiagnosis::Ready => "KVM ready",
+            AccelDiagnosis::HardwareUnsupported(_) => "Enable Intel VT-x/AMD-V in BIOS",
+            AccelDiagnosis::NeedsLinuxKvmEnable { .. } => "Click ENABLE KVM button above",
+            AccelDiagnosis::NeedsWindowsWhpxEnable => "Enable WHPX in Windows Features",
+        }
     }
 }
 
@@ -800,14 +975,38 @@ fn try_connect_or_boot_vm(
     status_arc: Arc<Mutex<ViewerStatusInfo>>,
     app_arc: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>>,
     scrcpy_arc: Arc<Mutex<Option<ScrcpyServerProcess>>>,
+    busy_flag: Arc<std::sync::atomic::AtomicBool>,
     run_setup_first: bool,
 ) {
+    if busy_flag
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _busy_guard = BusyGuard(busy_flag);
+
     if run_setup_first {
         if let Ok(mut st) = status_arc.lock() {
+            st.setup_logs.clear();
+            st.setup_phase = SetupPhase::Running {
+                step: 1,
+                total: 5,
+                progress_pct: None,
+                current_action: "Starting auto-setup...".to_string(),
+                download_target: Some(paths.data_root.to_string_lossy().into_owned()),
+            };
             st.vm_state_label = "Running auto-setup...".to_string();
+            st.push_log("[RUN] AUTO-SETUP STARTED - PLEASE WAIT");
         }
         let status_prog = Arc::clone(&status_arc);
         let res = run_auto_setup(&paths, &mut |msg| {
+            push_phase_log(&status_prog, msg);
             if let Ok(mut st) = status_prog.lock() {
                 st.vm_state_label = msg.to_string();
             }
@@ -815,12 +1014,13 @@ fn try_connect_or_boot_vm(
         let probe = SystemHostProbe;
         let refreshed = build_status_info(&paths, &cfg, &probe);
         if let Ok(mut st) = status_arc.lock() {
+            let prev_logs = st.setup_logs.clone();
+            let prev_phase = st.setup_phase.clone();
             *st = refreshed;
-            if let Ok(ref sum) = res {
-                if let Some(last) = sum.notes.last() {
-                    st.setup_hint = last.clone();
-                }
-            } else if let Err(ref e) = res {
+            st.setup_logs = prev_logs;
+            st.setup_phase = prev_phase;
+            if let Err(ref e) = res {
+                st.push_log(format!("[ERR] {e}"));
                 st.vm_state_label = e.clone();
             }
         }
@@ -828,7 +1028,14 @@ fn try_connect_or_boot_vm(
 
     let Ok(adb_bin) = find_adb_binary(None) else {
         if let Ok(mut st) = status_arc.lock() {
-            st.vm_state_label = "ADB not found (install Android SDK)".to_string();
+            let msg = "Install Android SDK platform-tools";
+            st.push_log("[WARN] ADB NOT FOUND");
+            st.push_log(format!("[NEXT] {msg}"));
+            st.push_log("[DONE] NOT READY YET");
+            st.vm_state_label = "ADB not found".to_string();
+            st.setup_phase = SetupPhase::ActionRequired {
+                next_step: msg.to_string(),
+            };
         }
         return;
     };
@@ -838,14 +1045,11 @@ fn try_connect_or_boot_vm(
     let _ = adb.start_server();
     let _ = droidlite_adb::cleanup_stale_adb_endpoints(&adb, cfg.adb_port);
 
-    let mut connected_serial = adb
-        .list_devices()
-        .ok()
-        .and_then(|devs| {
-            devs.into_iter()
-                .find(|(_, state)| *state == AdbDeviceState::Device)
-                .map(|(s, _)| s)
-        });
+    let mut connected_serial = adb.list_devices().ok().and_then(|devs| {
+        devs.into_iter()
+            .find(|(_, state)| *state == AdbDeviceState::Device)
+            .map(|(s, _)| s)
+    });
 
     if connected_serial.is_none()
         && adb
@@ -865,16 +1069,41 @@ fn try_connect_or_boot_vm(
             TargetOs::Windows => probe.has_whpx(),
         };
         if !has_qemu || !has_img || !has_accel {
+            let (state_lbl, next_step) = match (has_accel, has_qemu, has_img) {
+                (false, _, _) => {
+                    let specific = specific_accel_next_step();
+                    (specific, specific)
+                }
+                (_, false, false) => (
+                    "Need QEMU + Android image",
+                    "Install QEMU + Android 13 image",
+                ),
+                (_, false, true) => ("Need QEMU binary", "Install QEMU then retry"),
+                (_, true, false) => (
+                    "Need Android 13 image",
+                    "Install Android 13 x86_64 image",
+                ),
+                _ => ("VM stopped", "Click Start Android VM"),
+            };
             if let Ok(mut st) = status_arc.lock() {
                 st.qemu_ready = has_qemu;
                 st.image_ready = has_img;
                 st.accel_ready = has_accel;
-                st.vm_state_label = match (has_accel, has_qemu, has_img) {
-                    (false, _, _) => "Enable WHPX/KVM first".to_string(),
-                    (_, false, false) => "Need QEMU + Android image".to_string(),
-                    (_, false, true) => "Need QEMU binary".to_string(),
-                    (_, true, false) => "Need Android 13 image".to_string(),
-                    _ => "VM stopped".to_string(),
+                st.vm_state_label = state_lbl.to_string();
+                st.setup_hint = next_step.to_string();
+                if !has_accel && !cfg!(target_os = "windows") {
+                    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+                    if matches!(
+                        diagnose_linux_kvm(&cpuinfo, Path::new("/dev/kvm").exists(), false),
+                        AccelDiagnosis::HardwareUnsupported(_)
+                    ) {
+                        st.push_log("[WARN] CPU VT-X/AMD-V OFF IN BIOS");
+                    }
+                }
+                st.push_log(format!("[DONE] NOT READY: {state_lbl}"));
+                st.push_log(format!("[NEXT] {next_step}"));
+                st.setup_phase = SetupPhase::ActionRequired {
+                    next_step: next_step.to_string(),
                 };
             }
             return;
@@ -884,14 +1113,24 @@ fn try_connect_or_boot_vm(
         let free_ram = probe.free_ram_mb();
         if free_ram < cfg.ram_mb as u64 + 512 && free_ram >= 1536 {
             cfg.ram_mb = 1024;
+            push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
         }
 
         if let Ok(mut st) = status_arc.lock() {
+            st.setup_phase = SetupPhase::Running {
+                step: 5,
+                total: 5,
+                progress_pct: None,
+                current_action: format!("Booting Android VM ({} MB RAM)...", cfg.ram_mb),
+                download_target: None,
+            };
             st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+            st.push_log(format!("[RUN] BOOTING ANDROID VM ({} MB RAM)...", cfg.ram_mb));
         }
         let mut instance = make_real_app_for(&paths);
         match instance.start(&paths, &cfg, false, false, false) {
             Ok(()) => {
+                push_phase_log(&status_arc, "[OK] ANDROID VM BOOTED");
                 let _ = instance.prepare_flutter_session(&cfg, &[]);
                 connected_serial = Some(serial.clone());
                 if let Ok(mut slot) = app_arc.lock() {
@@ -900,7 +1139,12 @@ fn try_connect_or_boot_vm(
             }
             Err(e) => {
                 if let Ok(mut st) = status_arc.lock() {
+                    st.push_log(format!("[ERR] BOOT FAILED: {e}"));
+                    st.push_log("[NEXT] CHECK RAM / WHPX & RETRY");
                     st.vm_state_label = format!("Boot err: {e}");
+                    st.setup_phase = SetupPhase::ActionRequired {
+                        next_step: "Check RAM / WHPX & retry".to_string(),
+                    };
                 }
                 return;
             }
@@ -915,6 +1159,9 @@ fn try_connect_or_boot_vm(
             st.flutter_label = "ready in flutter devices".to_string();
             st.vm_state_label = "Android VM live".to_string();
             st.setup_hint = format!("flutter run -d {live_serial}");
+            st.setup_phase = SetupPhase::CompletedReady;
+            st.push_log(format!("[DONE] CONNECTED: {live_serial}"));
+            st.push_log("[OK] RUN: flutter devices");
         }
         if let Some(jar_path) = find_scrcpy_server_jar(&paths.data_root) {
             let display_cfg =

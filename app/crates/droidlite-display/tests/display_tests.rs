@@ -3,13 +3,13 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use droidlite_display::{
-    build_default_decoder_chain, build_scrcpy_launch_args, encode_control_message,
-    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button, hit_test_toolbar,
-    hit_test_update_banner, map_pointer_to_guest, parse_scrcpy_video_header,
-    render::render_ui_frame, render::Canvas, toolbar_button_event, validate_dropped_apk,
-    viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig, DisplayError,
-    H264Decoder, ScrcpyStreamHandle, StreamState, ToolbarButton, TouchAction, UpdateBannerAction,
-    UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
+    build_default_decoder_chain, build_scrcpy_launch_args, enable_accel_button_rect,
+    encode_control_message, encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button,
+    hit_test_enable_accel_button, hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest,
+    parse_scrcpy_video_header, render::render_ui_frame, render::Canvas, toolbar_button_event,
+    validate_dropped_apk, viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig,
+    DisplayError, H264Decoder, ScrcpyStreamHandle, SetupPhase, StreamState, ToolbarButton,
+    TouchAction, UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -445,4 +445,87 @@ fn action_button_hit_test_matches_rendered_button_rect() {
     assert_eq!(hit_test_action_button((cx, cy), win, guest, true), Some(true));
     assert_eq!(hit_test_action_button((cx, cy), win, guest, false), None);
     assert_eq!(hit_test_action_button((10.0, 10.0), win, guest, true), None);
+}
+
+#[test]
+fn push_log_caps_buffer_and_keeps_newest_lines() {
+    let mut st = ViewerStatusInfo::default();
+    st.push_log("   ");
+    assert!(st.setup_logs.is_empty());
+    for i in 0..30 {
+        st.push_log(format!("[INFO] line {i}"));
+    }
+    assert_eq!(st.setup_logs.len(), 24);
+    assert_eq!(st.setup_logs.first().unwrap(), "[INFO] line 6");
+    assert_eq!(st.setup_logs.last().unwrap(), "[INFO] line 29");
+
+    st.push_or_update_progress_log("[PROG] 20%", true);
+    st.push_or_update_progress_log("[PROG] 47%", true);
+    assert_eq!(st.setup_logs.len(), 24);
+    assert_eq!(st.setup_logs.last().unwrap(), "[PROG] 47%");
+}
+
+#[test]
+fn render_ui_frame_renders_realtime_log_panel_in_running_and_action_required_phases() {
+    let mut canvas = Canvas::new(440, 820);
+    let mut status = ViewerStatusInfo::default();
+    status.setup_phase = SetupPhase::Running {
+        step: 2,
+        total: 4,
+        progress_pct: Some(47),
+        current_action: "Installing QEMU via winget".to_string(),
+        download_target: Some(
+            r"C:\Users\Dev\AppData\Local\DroidLite\tools\scrcpy-server.jar".to_string(),
+        ),
+    };
+    status.push_log("[1/4] scrcpy ready");
+    status.push_log("[2/4] installing qemu...");
+    status.push_or_update_progress_log("[PROG] 47% - 47.0%", true);
+    render_ui_frame(
+        &mut canvas,
+        &status,
+        (720, 1280),
+        None,
+        None,
+        None,
+        8,
+        false,
+        None,
+        &StreamState::Standby,
+        &UpdateNotification::None,
+    );
+    let (bx, by, _bw, bh) = action_button_rect((440, 820), (720, 1280), false);
+    // Ensure action button renders cyan fill while running (sample left padding away from centered text).
+    let btn_idx = (((by + bh / 2) as usize) * 440 + ((bx + 12) as usize)) * 4;
+    assert!(canvas.pixels[btn_idx + 2] > 180);
+
+    status.setup_phase = SetupPhase::ActionRequired {
+        next_step: "Install Android 13 x86_64 image".to_string(),
+    };
+    status.push_log("[NEXT] Install Android 13 image");
+    render_ui_frame(
+        &mut canvas,
+        &status,
+        (720, 1280),
+        None,
+        None,
+        None,
+        16,
+        false,
+        None,
+        &StreamState::Standby,
+        &UpdateNotification::None,
+    );
+}
+
+#[test]
+fn enable_accel_button_hit_test_detects_card1_button() {
+    let win = (420, 700);
+    let guest = (720, 1280);
+    let (ax, ay, aw, ah) = enable_accel_button_rect(win, guest);
+    let cx = (ax + aw / 2) as f32;
+    let cy = (ay + ah / 2) as f32;
+    assert_eq!(hit_test_enable_accel_button((cx, cy), win, guest, true), Some(true));
+    assert_eq!(hit_test_enable_accel_button((cx, cy), win, guest, false), None);
+    assert_eq!(hit_test_enable_accel_button((10.0, 10.0), win, guest, true), None);
 }

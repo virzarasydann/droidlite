@@ -54,12 +54,31 @@ pub enum ViewerEvent {
     DropApk(PathBuf),
     InstallUpdate,
     RunSetupOrStart,
+    EnableAccelOnly,
     CloseRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SetupPhase {
+    #[default]
+    Idle,
+    Running {
+        step: u8,
+        total: u8,
+        progress_pct: Option<u8>,
+        current_action: String,
+        download_target: Option<String>,
+    },
+    CompletedReady,
+    ActionRequired {
+        next_step: String,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ViewerStatusInfo {
     pub app_version: String,
+    pub is_windows: bool,
     pub accel_ready: bool,
     pub qemu_ready: bool,
     pub image_ready: bool,
@@ -76,12 +95,53 @@ pub struct ViewerStatusInfo {
     pub stream_label: String,
     pub vm_state_label: String,
     pub setup_hint: String,
+    pub default_download_dir: String,
+    pub setup_phase: SetupPhase,
+    pub setup_logs: Vec<String>,
+}
+
+const MAX_SETUP_LOGS: usize = 24;
+
+impl ViewerStatusInfo {
+    pub fn push_log(&mut self, line: impl Into<String>) {
+        let trimmed = line.into().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.setup_logs.push(trimmed);
+        if self.setup_logs.len() > MAX_SETUP_LOGS {
+            let drain = self.setup_logs.len() - MAX_SETUP_LOGS;
+            self.setup_logs.drain(0..drain);
+        }
+    }
+
+    pub fn push_or_update_progress_log(&mut self, line: impl Into<String>, is_progress: bool) {
+        let trimmed = line.into().trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if is_progress {
+            if let Some(last) = self.setup_logs.last_mut() {
+                if last.starts_with("[PROG]") {
+                    *last = trimmed;
+                    return;
+                }
+            }
+        }
+        self.push_log(trimmed);
+    }
 }
 
 impl Default for ViewerStatusInfo {
     fn default() -> Self {
+        let default_download_dir = if cfg!(target_os = "windows") {
+            r"%LOCALAPPDATA%\DroidLite".to_string()
+        } else {
+            "~/.local/share/droidlite".to_string()
+        };
         Self {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
+            is_windows: cfg!(target_os = "windows"),
             accel_ready: false,
             qemu_ready: false,
             image_ready: false,
@@ -98,6 +158,9 @@ impl Default for ViewerStatusInfo {
             stream_label: "60 FPS H.264 standby".to_string(),
             vm_state_label: "Need QEMU + Android image".to_string(),
             setup_hint: "Click Auto Setup to install missing tools".to_string(),
+            default_download_dir,
+            setup_phase: SetupPhase::Idle,
+            setup_logs: Vec::new(),
         }
     }
 }
@@ -120,6 +183,48 @@ pub fn viewport_rect(win_size: (u32, u32), guest_size: (u32, u32)) -> (i32, i32,
     (sx, sy, sw, sh)
 }
 
+pub fn card1_top_y(win_size: (u32, u32), guest_size: (u32, u32)) -> i32 {
+    let landscape = guest_size.0 > guest_size.1;
+    let (_sx, sy, _sw, _sh) = viewport_rect(win_size, guest_size);
+    let bar_h = 28;
+    let emblem_size = if landscape { 30 } else { 36 };
+    let after_header = sy + bar_h + if landscape { 10 } else { 14 } + emblem_size + if landscape { 10 } else { 12 };
+    after_header + if landscape { 8 } else { 10 }
+}
+
+pub fn enable_accel_button_rect(
+    win_size: (u32, u32),
+    guest_size: (u32, u32),
+) -> (i32, i32, i32, i32) {
+    let landscape = guest_size.0 > guest_size.1;
+    let (sx, _sy, sw, _sh) = viewport_rect(win_size, guest_size);
+    let inner_x = sx + 16;
+    let inner_w = (sw - 32).max(100);
+    let card_w = if landscape { (inner_w - 8) / 2 } else { inner_w };
+    let cy = card1_top_y(win_size, guest_size);
+    let btn_w = 88.min(card_w - 16).max(64);
+    let btn_h = 20;
+    (inner_x + card_w - btn_w - 8, cy + 8, btn_w, btn_h)
+}
+
+pub fn hit_test_enable_accel_button(
+    win_pos: (f32, f32),
+    win_size: (u32, u32),
+    guest_size: (u32, u32),
+    visible: bool,
+) -> Option<bool> {
+    if !visible {
+        return None;
+    }
+    let (bx, by, bw, bh) = enable_accel_button_rect(win_size, guest_size);
+    let (x, y) = win_pos;
+    if x >= bx as f32 && x <= (bx + bw) as f32 && y >= by as f32 && y <= (by + bh) as f32 {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 pub fn action_button_rect(
     win_size: (u32, u32),
     guest_size: (u32, u32),
@@ -128,10 +233,10 @@ pub fn action_button_rect(
     let (sx, sy, sw, sh) = viewport_rect(win_size, guest_size);
     let inner_x = sx + 16;
     let inner_w = (sw - 32).max(100);
-    let drop_h = if landscape { 34 } else { 44 };
-    let drop_y = sy + sh - drop_h - if landscape { 10 } else { 30 };
-    let btn_h = 34;
-    let btn_y = drop_y - btn_h - 8;
+    let drop_h = if landscape { 30 } else { 36 };
+    let drop_y = sy + sh - drop_h - if landscape { 8 } else { 22 };
+    let btn_h = 30;
+    let btn_y = drop_y - btn_h - 6;
     (inner_x, btn_y, inner_w, btn_h)
 }
 
@@ -322,7 +427,7 @@ pub fn run_viewer_with_options(
     let capture_mode = options.screenshot_path.is_some();
     let mut attrs = WindowAttributes::default()
         .with_title("DroidLite — AOSP 13 x86_64")
-        .with_inner_size(LogicalSize::new(440.0, 820.0));
+        .with_inner_size(LogicalSize::new(420.0, 700.0));
     if capture_mode {
         attrs = attrs.with_active(false);
         #[cfg(target_os = "windows")]
@@ -491,6 +596,20 @@ pub fn run_viewer_with_options(
                             }
                             on_event(ev);
                         } else if current_live_frame.is_none()
+                            && hit_test_enable_accel_button(
+                                cursor_pos,
+                                win_size,
+                                guest_size,
+                                !status.accel_ready,
+                            ) == Some(true)
+                        {
+                            if matches!(status.setup_phase, SetupPhase::Running { .. }) {
+                                toast = Some("ALREADY RUNNING - PLEASE WAIT".to_string());
+                            } else {
+                                toast = Some("CHECKING / ENABLING KVM/WHPX...".to_string());
+                                on_event(ViewerEvent::EnableAccelOnly);
+                            }
+                        } else if current_live_frame.is_none()
                             && hit_test_action_button(
                                 cursor_pos,
                                 win_size,
@@ -498,8 +617,12 @@ pub fn run_viewer_with_options(
                                 !status.vm_running,
                             ) == Some(true)
                         {
-                            toast = Some("RUNNING AUTO-SETUP / START...".to_string());
-                            on_event(ViewerEvent::RunSetupOrStart);
+                            if matches!(status.setup_phase, SetupPhase::Running { .. }) {
+                                toast = Some("SETUP ALREADY RUNNING - PLEASE WAIT".to_string());
+                            } else {
+                                toast = Some("STARTING REALTIME SETUP...".to_string());
+                                on_event(ViewerEvent::RunSetupOrStart);
+                            }
                         } else if let Some((gx, gy)) =
                             map_pointer_to_guest(cursor_pos, win_size, guest_size)
                         {

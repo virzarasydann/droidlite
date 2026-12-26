@@ -7,7 +7,10 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
-use droidlite_cli::{find_base_image_in, DroidLiteApp};
+use droidlite_cli::{
+    build_linux_kvm_enable_script, diagnose_linux_kvm, find_base_image_in,
+    parse_percent_from_line, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
+};
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
 };
@@ -399,4 +402,55 @@ fn find_base_image_in_discovers_local_and_android_sdk_x86_64_images() {
     fs::write(&local_img, b"local").unwrap();
     assert_eq!(find_base_image_in(&paths.base_dir, &[sdk]), Some(local_img));
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sanitize_stream_line_strips_ansi_and_carriage_return_spinners() {
+    assert_eq!(
+        sanitize_stream_line("old\r\x1b[32mDownloading 45%\x1b[0m\r"),
+        Some("Downloading 45%".to_string())
+    );
+    assert_eq!(sanitize_stream_line("  |  "), None);
+    assert_eq!(sanitize_stream_line("\r/\r-\r\\"), None);
+}
+
+#[test]
+fn parse_percent_from_line_handles_curl_winget_and_sdkmanager_formats() {
+    assert_eq!(parse_percent_from_line("###### 47.2%"), Some(47));
+    assert_eq!(parse_percent_from_line("Fetch: 100%"), Some(100));
+    assert_eq!(parse_percent_from_line("12.5 MB / 50.0 MB"), Some(25));
+    assert_eq!(parse_percent_from_line("512 KB / 1024 KB"), Some(50));
+    assert_eq!(parse_percent_from_line("no progress here"), None);
+}
+
+#[test]
+fn diagnose_linux_kvm_detects_intel_amd_ready_and_unsupported() {
+    assert_eq!(diagnose_linux_kvm("", true, true), AccelDiagnosis::Ready);
+    assert_eq!(
+        diagnose_linux_kvm("flags : fpu vmx sse4_2", false, false),
+        AccelDiagnosis::NeedsLinuxKvmEnable {
+            module: "kvm_intel",
+            dev_kvm_exists: false,
+        }
+    );
+    assert_eq!(
+        diagnose_linux_kvm("flags : fpu svm sse4_2", true, false),
+        AccelDiagnosis::NeedsLinuxKvmEnable {
+            module: "kvm_amd",
+            dev_kvm_exists: true,
+        }
+    );
+    assert!(matches!(
+        diagnose_linux_kvm("flags : fpu sse4_2", false, false),
+        AccelDiagnosis::HardwareUnsupported(_)
+    ));
+}
+
+#[test]
+fn build_linux_kvm_enable_script_validates_inputs_and_builds_safe_script() {
+    let ok = build_linux_kvm_enable_script("kvm_intel", "virza").unwrap();
+    assert!(ok.contains("modprobe kvm && modprobe kvm_intel"));
+    assert!(ok.contains("usermod -aG kvm virza"));
+    assert!(build_linux_kvm_enable_script("bad_mod", "virza").is_err());
+    assert!(build_linux_kvm_enable_script("kvm_intel", "bad;user").is_err());
 }

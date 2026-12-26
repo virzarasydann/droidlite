@@ -7,8 +7,8 @@ use winit::window::Window;
 use crate::decoder::VideoFrame;
 use crate::stream::StreamState;
 use crate::viewer::{
-    action_button_rect, viewport_rect, ToolbarButton, UpdateNotification, ViewerStatusInfo,
-    TOOLBAR_HEIGHT_PX,
+    action_button_rect, card1_top_y, enable_accel_button_rect, viewport_rect, SetupPhase,
+    ToolbarButton, UpdateNotification, ViewerStatusInfo, TOOLBAR_HEIGHT_PX,
 };
 use crate::DisplayError;
 
@@ -360,13 +360,13 @@ pub fn render_ui_frame(
     canvas.fill_rect(icon_x + 28, sy + 11, 13, 6, ACCENT_MINT);
     canvas.fill_rect(icon_x + 44, sy + 12, 2, 4, TEXT_SECONDARY);
 
-    // Inner layout adapts cleanly between portrait and landscape.
+    // Inner layout adapts cleanly between portrait and landscape (fits 768p laptops).
     let inner_x = sx + 16;
     let inner_w = (sw - 32).max(100);
-    let mut cy = sy + bar_h + if landscape { 12 } else { 20 };
+    let mut cy = sy + bar_h + if landscape { 10 } else { 14 };
 
     // DroidLite emblem + header.
-    let emblem_size = if landscape { 34 } else { 42 };
+    let emblem_size = if landscape { 30 } else { 36 };
     canvas.fill_rounded_rect(inner_x, cy, emblem_size, emblem_size, 10, Color::rgb(18, 56, 48));
     canvas.stroke_rounded_rect(inner_x, cy, emblem_size, emblem_size, 10, 2, ACCENT_MINT);
     let ex = inner_x + emblem_size / 2;
@@ -378,10 +378,10 @@ pub fn render_ui_frame(
     canvas.fill_circle(ex + 4, ey - 3, 2, BG_SCREEN_TOP);
 
     let title_x = inner_x + emblem_size + 12;
-    canvas.draw_text(title_x, cy + 4, "DROIDLITE", 2, TEXT_PRIMARY);
+    canvas.draw_text(title_x, cy + 3, "DROIDLITE", 2, TEXT_PRIMARY);
     canvas.draw_text_clipped(
         title_x,
-        cy + 24,
+        cy + 22,
         inner_w - emblem_size - 14,
         "No GApps · Light Dev VM",
         1,
@@ -409,16 +409,16 @@ pub fn render_ui_frame(
     let pill_w = Canvas::text_width(pill_text, 1) + 22;
     let pill_x = inner_x + inner_w - pill_w;
     if pill_x > title_x + 110 {
-        canvas.fill_rounded_rect(pill_x, cy + 8, pill_w, 20, 10, Color::rgb(26, 36, 50));
-        canvas.fill_circle(pill_x + 9, cy + 18, 3, pill_color);
-        canvas.draw_text(pill_x + 16, cy + 14, pill_text, 1, TEXT_PRIMARY);
+        canvas.fill_rounded_rect(pill_x, cy + 6, pill_w, 20, 10, Color::rgb(26, 36, 50));
+        canvas.fill_circle(pill_x + 9, cy + 16, 3, pill_color);
+        canvas.draw_text(pill_x + 16, cy + 12, pill_text, 1, TEXT_PRIMARY);
     }
 
-    cy += emblem_size + if landscape { 14 } else { 18 };
+    cy += emblem_size + if landscape { 10 } else { 12 };
 
     // Hero divider line.
     canvas.fill_rect(inner_x, cy, inner_w, 1, BORDER_SUBTLE);
-    cy += if landscape { 8 } else { 12 };
+    cy = card1_top_y((canvas.width, canvas.height), guest_size);
 
     let vm_engine_line = format!(
         "QEMU {}   IMAGE {}",
@@ -470,13 +470,13 @@ pub fn render_ui_frame(
 
     let (btn_x, btn_y, btn_w, btn_h) =
         action_button_rect((canvas.width, canvas.height), guest_size, landscape);
-    let drop_h = if landscape { 34 } else { 44 };
-    let drop_y = sy + sh - drop_h - if landscape { 10 } else { 30 };
+    let drop_h = if landscape { 30 } else { 36 };
+    let drop_y = sy + sh - drop_h - if landscape { 8 } else { 22 };
 
     if landscape {
-        let gap = 8;
+        let gap = 6;
         let card_w = (inner_w - gap) / 2;
-        let card_h = ((btn_y - cy - 16) / 2).clamp(44, 78);
+        let card_h = ((btn_y - cy - 72) / 2).clamp(44, 62);
         for (idx, (kicker, line1, line2, dot)) in cards.iter().enumerate() {
             let col = (idx % 2) as i32;
             let row = (idx / 2) as i32;
@@ -484,10 +484,16 @@ pub fn render_ui_frame(
             let ry = cy + row * (card_h + gap);
             draw_info_card(canvas, cx, ry, card_w, card_h, kicker, line1, line2, *dot, idx % 2 == 0);
         }
+        let log_y = cy + card_h * 2 + gap + 6;
+        let log_h = btn_y - log_y - 6;
+        if log_h >= 42 {
+            draw_realtime_log_panel(canvas, inner_x, log_y, inner_w, log_h, status, frame_idx);
+        }
     } else {
-        let gap = 8;
-        let max_cards_h = (btn_y - cy - 12 - gap * 3).max(200);
-        let card_h = (max_cards_h / 4).clamp(54, 86);
+        let gap = 6;
+        let reserved_log_h = 132;
+        let max_cards_h = (btn_y - cy - reserved_log_h - gap * 3).max(180);
+        let card_h = (max_cards_h / 4).clamp(45, 58);
         for (idx, (kicker, line1, line2, dot)) in cards.iter().enumerate() {
             draw_info_card(
                 canvas,
@@ -503,24 +509,70 @@ pub fn render_ui_frame(
             );
             cy += card_h + gap;
         }
+        let log_y = cy + 2;
+        let log_h = (btn_y - log_y - 8).max(88);
+        draw_realtime_log_panel(canvas, inner_x, log_y, inner_w, log_h, status, frame_idx);
     }
 
-    // Primary interactive button: Auto-Setup missing tools or Start Android VM.
+    // Dedicated always-visible ENABLE KVM / ENABLE WHPX pill inside Card 1 when accel is off.
+    if !status.accel_ready {
+        let (ax, ay, aw, ah) = enable_accel_button_rect((canvas.width, canvas.height), guest_size);
+        let accel_label = if status.is_windows {
+            "ENABLE WHPX"
+        } else {
+            "ENABLE KVM"
+        };
+        canvas.fill_rounded_rect(ax, ay, aw, ah, 6, ACCENT_AMBER);
+        let tw = Canvas::text_width(accel_label, 1);
+        canvas.draw_text_clipped(
+            ax + ((aw - tw) / 2).max(4),
+            ay + (ah / 2) - 4,
+            aw - 8,
+            accel_label,
+            1,
+            BG_STATUS_BAR,
+        );
+    }
+
+    // Primary interactive button: keeps ENABLE KVM / ENABLE WHPX visible even in ActionRequired.
     if !status.vm_running {
         let all_vm_ready = status.qemu_ready && status.image_ready;
-        let btn_bg = if all_vm_ready { ACCENT_MINT } else { ACCENT_AMBER };
-        let btn_text = if all_vm_ready {
-            "START ANDROID VM"
+        let accel_cta = if status.is_windows {
+            "ENABLE WHPX & AUTO SETUP"
         } else {
-            "AUTO SETUP MISSING TOOLS"
+            "ENABLE KVM & AUTO SETUP"
+        };
+        let (btn_bg, btn_text) = match &status.setup_phase {
+            SetupPhase::Running {
+                step,
+                total,
+                progress_pct: Some(pct),
+                ..
+            } => (
+                ACCENT_CYAN,
+                format!("DOWNLOADING {pct}% (STEP {step}/{total})"),
+            ),
+            SetupPhase::Running { step, total, .. } => (
+                ACCENT_CYAN,
+                format!("STEP {step}/{total} RUNNING - PLEASE WAIT"),
+            ),
+            SetupPhase::CompletedReady => (ACCENT_MINT, "VM LIVE".to_string()),
+            SetupPhase::Idle | SetupPhase::ActionRequired { .. } if !status.accel_ready => {
+                (ACCENT_AMBER, accel_cta.to_string())
+            }
+            SetupPhase::ActionRequired { .. } => {
+                (ACCENT_AMBER, "RETRY SETUP / CHECK AGAIN".to_string())
+            }
+            SetupPhase::Idle if all_vm_ready => (ACCENT_MINT, "START ANDROID VM".to_string()),
+            SetupPhase::Idle => (ACCENT_AMBER, "AUTO SETUP MISSING TOOLS".to_string()),
         };
         canvas.fill_rounded_rect(btn_x, btn_y, btn_w, btn_h, 8, btn_bg);
-        let bw_txt = Canvas::text_width(btn_text, 1);
+        let bw_txt = Canvas::text_width(&btn_text, 1);
         canvas.draw_text_clipped(
             btn_x + ((btn_w - bw_txt) / 2).max(8),
             btn_y + (btn_h / 2) - 4,
             btn_w - 16,
-            btn_text,
+            &btn_text,
             1,
             BG_STATUS_BAR,
         );
@@ -548,7 +600,11 @@ pub fn render_ui_frame(
         canvas.stroke_rounded_rect(inner_x, toast_y, inner_w, toast_h, 8, 1, ACCENT_MINT);
         canvas.draw_text_clipped(inner_x + 10, toast_y + 8, inner_w - 20, msg, 1, TEXT_PRIMARY);
     } else if !landscape {
-        let foot = &status.setup_hint;
+        let (foot, foot_color) = match &status.setup_phase {
+            SetupPhase::ActionRequired { next_step } => (next_step.as_str(), ACCENT_AMBER),
+            SetupPhase::Running { current_action, .. } => (current_action.as_str(), ACCENT_CYAN),
+            _ => (status.setup_hint.as_str(), TEXT_MUTED),
+        };
         let fw = Canvas::text_width(foot, 1);
         canvas.draw_text_clipped(
             sx + ((sw - fw) / 2).max(8),
@@ -556,7 +612,7 @@ pub fn render_ui_frame(
             sw - 16,
             foot,
             1,
-            TEXT_MUTED,
+            foot_color,
         );
     }
 
@@ -721,6 +777,153 @@ fn blit_rgba_scaled(canvas: &mut Canvas, frame: &VideoFrame, dst_x: i32, dst_y: 
     }
 }
 
+fn draw_realtime_log_panel(
+    canvas: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    status: &ViewerStatusInfo,
+    frame_idx: u64,
+) {
+    let (border, badge_color, badge_text) = match &status.setup_phase {
+        SetupPhase::Running {
+            step,
+            total,
+            progress_pct,
+            ..
+        } => {
+            let spinners = ['|', '/', '-', '\\'];
+            let sp = spinners[((frame_idx / 8) as usize) % spinners.len()];
+            let label = match progress_pct {
+                Some(pct) => format!("{sp} {pct}% ({step}/{total})"),
+                None => format!("{sp} STEP {step}/{total}"),
+            };
+            (ACCENT_CYAN, ACCENT_CYAN, label)
+        }
+        SetupPhase::CompletedReady => (ACCENT_MINT, ACCENT_MINT, "DONE - LIVE".to_string()),
+        SetupPhase::ActionRequired { .. } => {
+            (ACCENT_AMBER, ACCENT_AMBER, "ACTION NEEDED".to_string())
+        }
+        SetupPhase::Idle => (BORDER_SUBTLE, TEXT_MUTED, "IDLE".to_string()),
+    };
+
+    canvas.fill_rounded_rect(x, y, w, h, 8, BG_STATUS_BAR);
+    canvas.stroke_rounded_rect(x, y, w, h, 8, 1, border);
+
+    // Header strip inside console.
+    canvas.fill_circle(x + 12, y + 11, 3, badge_color);
+    canvas.draw_text(x + 20, y + 8, "REALTIME LOG", 1, TEXT_PRIMARY);
+    let bw = Canvas::text_width(&badge_text, 1);
+    canvas.draw_text(x + w - bw - 10, y + 8, &badge_text, 1, badge_color);
+
+    // Progress bar when setup/boot is running (uses real download % when available).
+    if let SetupPhase::Running {
+        step,
+        total,
+        progress_pct,
+        ..
+    } = &status.setup_phase
+    {
+        let bar_x = x + 8;
+        let bar_y = y + 20;
+        let bar_w = (w - 16).max(20);
+        let pct = match progress_pct {
+            Some(p) => (*p as f32 / 100.0).clamp(0.02, 1.0),
+            None => (*step as f32 / (*total).max(1) as f32).clamp(0.08, 1.0),
+        };
+        canvas.fill_rect(bar_x, bar_y, bar_w, 3, Color::rgb(26, 36, 50));
+        canvas.fill_rect(
+            bar_x,
+            bar_y,
+            (bar_w as f32 * pct).round() as i32,
+            3,
+            ACCENT_CYAN,
+        );
+    } else {
+        canvas.fill_rect(x + 8, y + 21, (w - 16).max(20), 1, Color::rgb(28, 38, 52));
+    }
+
+    // Active or default download destination strip directly under progress bar.
+    let (dest_line, dest_color) = match &status.setup_phase {
+        SetupPhase::Running {
+            download_target: Some(target),
+            ..
+        } => (format!("TO: {target}"), ACCENT_CYAN),
+        _ => (
+            format!("DEFAULT DIR: {}", status.default_download_dir),
+            TEXT_SECONDARY,
+        ),
+    };
+    canvas.draw_text_clipped(x + 10, y + 26, w - 20, &dest_line, 1, dest_color);
+    canvas.fill_rect(x + 8, y + 36, (w - 16).max(20), 1, Color::rgb(24, 34, 48));
+
+    let body_y = y + 41;
+    let line_h = 13;
+    let max_lines = ((h - 46) / line_h).max(2) as usize;
+
+    let tools_line = format!("[DIR] TOOLS: {}/tools", status.default_download_dir);
+    let image_line = format!("[DIR] IMAGE: {}/base", status.default_download_dir);
+    let default_lines = [
+        tools_line.as_str(),
+        image_line.as_str(),
+        "[INFO] CLICK BUTTON BELOW TO AUTO SETUP",
+    ];
+
+    if status.setup_logs.is_empty() {
+        for (i, line) in default_lines.iter().take(max_lines).enumerate() {
+            let color = if line.starts_with("[DIR]") {
+                ACCENT_CYAN
+            } else {
+                TEXT_MUTED
+            };
+            canvas.draw_text_clipped(
+                x + 10,
+                body_y + (i as i32) * line_h,
+                w - 20,
+                line,
+                1,
+                color,
+            );
+        }
+        return;
+    }
+
+    let start = status.setup_logs.len().saturating_sub(max_lines);
+    for (i, line) in status.setup_logs[start..].iter().enumerate() {
+        let upper = line.to_ascii_uppercase();
+        let color = if upper.starts_with("[OK]") || upper.starts_with("[DONE]") {
+            ACCENT_MINT
+        } else if upper.starts_with("[ERR]") {
+            ACCENT_ROSE
+        } else if upper.starts_with("[WARN]") || upper.starts_with("[NEXT]") {
+            ACCENT_AMBER
+        } else if upper.starts_with("[1/")
+            || upper.starts_with("[2/")
+            || upper.starts_with("[3/")
+            || upper.starts_with("[4/")
+            || upper.starts_with("[5/")
+            || upper.starts_with("[RUN]")
+            || upper.starts_with("[WAIT]")
+            || upper.starts_with("[TO]")
+            || upper.starts_with("[DIR]")
+            || upper.starts_with("[PROG]")
+        {
+            ACCENT_CYAN
+        } else {
+            TEXT_SECONDARY
+        };
+        canvas.draw_text_clipped(
+            x + 10,
+            body_y + (i as i32) * line_h,
+            w - 20,
+            line,
+            1,
+            color,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_info_card(
     canvas: &mut Canvas,
@@ -741,7 +944,7 @@ fn draw_info_card(
     canvas.draw_text_clipped(x + 24, y + 12, w - 34, kicker, 1, TEXT_MUTED);
     let mid_y = y + (h / 2) - 2;
     canvas.draw_text_clipped(x + 12, mid_y, w - 24, line1, 1, TEXT_PRIMARY);
-    let bot_y = (mid_y + 15).min(y + h - 14);
+    let bot_y = (mid_y + 12).min(y + h - 11);
     canvas.draw_text_clipped(x + 12, bot_y, w - 24, line2, 1, TEXT_SECONDARY);
 }
 
@@ -800,6 +1003,15 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '?' => [0b01110, 0b10001, 0b00010, 0b00100, 0b00100, 0b00000, 0b00100],
         '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
         ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '\\' => [0b10000, 0b01000, 0b01000, 0b00100, 0b00010, 0b00010, 0b00001],
+        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '>' => [0b10000, 0b01000, 0b00100, 0b00010, 0b00100, 0b01000, 0b10000],
+        '<' => [0b00001, 0b00010, 0b00100, 0b01000, 0b00100, 0b00010, 0b00001],
+        '~' => [0b00000, 0b01001, 0b10110, 0b00000, 0b00000, 0b00000, 0b00000],
+        '#' => [0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000],
+        ';' => [0b00000, 0b00100, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+        '\'' => [0b00100, 0b00100, 0b01000, 0b00000, 0b00000, 0b00000, 0b00000],
         ' ' => [0; 7],
         _ => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
     }

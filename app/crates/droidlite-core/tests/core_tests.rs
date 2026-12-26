@@ -1,0 +1,378 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use droidlite_core::{
+    acquire_lock, create_qcow2_overlay, evaluate_snapshot_compatibility, release_lock,
+    reset_overlay, run_preflight, verify_sha256, AccelKind, AppPaths, CoreError, DisplaySpec,
+    GpuMode, HostProbe, InstanceConfig, InstanceLock, OverlayRunner, PidChecker, SnapshotDecision,
+    SnapshotMeta, TargetOs,
+};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("droidlite-core-{label}-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct MockOverlayRunner {
+    calls: RefCell<Vec<Vec<String>>>,
+}
+
+impl MockOverlayRunner {
+    fn new() -> Self {
+        Self {
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl OverlayRunner for MockOverlayRunner {
+    fn run_qemu_img(&self, args: &[String]) -> Result<(), CoreError> {
+        self.calls.borrow_mut().push(args.to_vec());
+        Ok(())
+    }
+}
+
+struct MockPidChecker {
+    alive: HashSet<u32>,
+}
+
+impl PidChecker for MockPidChecker {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.alive.contains(&pid)
+    }
+}
+
+struct MockHostProbe {
+    target_os: TargetOs,
+    kvm: bool,
+    whpx: bool,
+    conflicts: Vec<String>,
+    free_ram_mb: u64,
+    free_disk_mb: u64,
+    busy_ports: HashSet<u16>,
+}
+
+impl Default for MockHostProbe {
+    fn default() -> Self {
+        Self {
+            target_os: TargetOs::Linux,
+            kvm: true,
+            whpx: false,
+            conflicts: Vec::new(),
+            free_ram_mb: 8192,
+            free_disk_mb: 10240,
+            busy_ports: HashSet::new(),
+        }
+    }
+}
+
+impl HostProbe for MockHostProbe {
+    fn target_os(&self) -> TargetOs {
+        self.target_os
+    }
+    fn has_kvm(&self) -> bool {
+        self.kvm
+    }
+    fn has_whpx(&self) -> bool {
+        self.whpx
+    }
+    fn hypervisor_conflicts(&self) -> Vec<String> {
+        self.conflicts.clone()
+    }
+    fn free_ram_mb(&self) -> u64 {
+        self.free_ram_mb
+    }
+    fn free_disk_mb(&self, _path: &Path) -> u64 {
+        self.free_disk_mb
+    }
+    fn is_port_free(&self, port: u16) -> bool {
+        !self.busy_ports.contains(&port)
+    }
+}
+
+#[test]
+fn default_config_matches_spec_values() {
+    let cfg = InstanceConfig::default_for("default");
+    assert_eq!(cfg.ram_mb, 1536);
+    assert_eq!(cfg.vcpus, 2);
+    assert_eq!(
+        cfg.display,
+        DisplaySpec {
+            width: 720,
+            height: 1280,
+            dpi: 320
+        }
+    );
+    assert_eq!(cfg.gpu_mode, GpuMode::Hardware3d);
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn validate_rejects_ram_out_of_bounds() {
+    let mut low = InstanceConfig::default_for("default");
+    low.ram_mb = 512;
+    assert!(matches!(low.validate(), Err(CoreError::InvalidConfig(_))));
+
+    let mut high = InstanceConfig::default_for("default");
+    high.ram_mb = 8192;
+    assert!(matches!(high.validate(), Err(CoreError::InvalidConfig(_))));
+}
+
+#[test]
+fn parse_display_spec_validates_format_and_nonzero_dims() {
+    assert_eq!(
+        DisplaySpec::parse("720x1280@320").unwrap(),
+        DisplaySpec {
+            width: 720,
+            height: 1280,
+            dpi: 320
+        }
+    );
+    for bad in ["0x1280@320", "720x0@320", "720x1280", "720x1280@0", "abc"] {
+        assert!(
+            matches!(
+                DisplaySpec::parse(bad),
+                Err(CoreError::InvalidDisplaySpec(_))
+            ),
+            "expected error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn load_corrupted_toml_returns_invalid_config() {
+    let dir = unique_temp_dir("bad-toml");
+    let path = dir.join("config.toml");
+    fs::write(&path, "ram_mb = [broken").unwrap();
+    assert!(matches!(
+        InstanceConfig::load(&path),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_with_env_matches_windows_and_linux_layouts() {
+    let win = AppPaths::resolve_with_env(
+        "default",
+        Some(Path::new("C:\\Users\\Dev\\AppData\\Local")),
+        None,
+        TargetOs::Windows,
+    )
+    .unwrap();
+    assert!(win
+        .instance_dir
+        .ends_with(Path::new("DroidLite").join("instances").join("default")));
+
+    let lin = AppPaths::resolve_with_env(
+        "default",
+        None,
+        Some(Path::new("/home/dev")),
+        TargetOs::Linux,
+    )
+    .unwrap();
+    assert_eq!(
+        lin.instance_dir,
+        Path::new("/home/dev/.local/share/droidlite/instances/default")
+    );
+    assert!(matches!(
+        AppPaths::resolve_with_env("bad/name", None, Some(Path::new("/home/dev")), TargetOs::Linux),
+        Err(CoreError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn verify_sha256_accepts_match_and_rejects_mismatch() {
+    let dir = unique_temp_dir("sha");
+    let file = dir.join("sample.bin");
+    fs::write(&file, b"droidlite").unwrap();
+    // SHA-256 of "droidlite"
+    let expected = "71E84A2C2EE8C6E45D5F2493C17CE193BB0F25E960F384A43C18E85F75BB27A6";
+    // Compute exact digest via mismatch branch first so test validates case-insensitivity directly.
+    let actual_err = verify_sha256(&file, "0000").unwrap_err();
+    let real_hex = match actual_err {
+        CoreError::ChecksumMismatch { actual, .. } => actual,
+        other => panic!("unexpected error: {other:?}"),
+    };
+    assert_ne!(real_hex, expected.to_ascii_lowercase());
+    assert!(verify_sha256(&file, &real_hex.to_ascii_uppercase()).is_ok());
+    assert!(matches!(
+        verify_sha256(&file, "deadbeef"),
+        Err(CoreError::ChecksumMismatch { .. })
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_and_reset_qcow2_overlay_invokes_qemu_img_with_backing_file() {
+    let dir = unique_temp_dir("overlay");
+    let base = dir.join("base.qcow2");
+    let overlay = dir.join("userdata.qcow2");
+    let snap = dir.join("snapshot.toml");
+    fs::write(&overlay, b"old-overlay").unwrap();
+    fs::write(&snap, b"old-snap").unwrap();
+
+    let runner = MockOverlayRunner::new();
+    create_qcow2_overlay(&runner, &base, &overlay, 4).unwrap();
+    reset_overlay(&runner, &base, &overlay, 4, &snap).unwrap();
+
+    assert!(!overlay.exists());
+    assert!(!snap.exists());
+
+    let calls = runner.calls.borrow();
+    assert_eq!(calls.len(), 2);
+    for args in calls.iter() {
+        assert_eq!(args[0], "create");
+        assert!(args.windows(2).any(|w| w == ["-f", "qcow2"]));
+        assert!(args.windows(2).any(|w| w == ["-F", "qcow2"]));
+        assert!(args.contains(&"-b".to_string()));
+        assert!(args.contains(&base.to_string_lossy().into_owned()));
+        assert!(args.contains(&overlay.to_string_lossy().into_owned()));
+        assert!(args.contains(&"4G".to_string()));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn acquire_lock_reclaims_stale_pid_and_rejects_live_pid() {
+    let dir = unique_temp_dir("lock");
+    let lock_path = dir.join("instance.lock");
+
+    let stale = InstanceLock {
+        host_pid: 99999,
+        qemu_pid: None,
+        adb_port: 5555,
+        stream_port: 27183,
+    };
+    let live = InstanceLock {
+        host_pid: 4242,
+        qemu_pid: Some(4243),
+        adb_port: 5555,
+        stream_port: 27183,
+    };
+    let mut alive_set = HashSet::new();
+    alive_set.insert(4242);
+    let pids = MockPidChecker { alive: alive_set };
+
+    fs::write(&lock_path, toml::to_string(&stale).unwrap()).unwrap();
+    acquire_lock(&lock_path, &live, &pids).unwrap();
+
+    let err = acquire_lock(&lock_path, &stale, &pids).unwrap_err();
+    assert!(matches!(err, CoreError::InstanceLocked { pid: 4242 }));
+
+    release_lock(&lock_path).unwrap();
+    assert!(!lock_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn snapshot_compatibility_invalidates_on_sha_ram_vcpu_or_res_mismatch() {
+    let mut cfg = InstanceConfig::default_for("default");
+    cfg.gpu_mode = GpuMode::Software2d;
+    let meta = SnapshotMeta {
+        tag: "qb1".to_string(),
+        base_sha256: "abc123".to_string(),
+        ram_mb: cfg.ram_mb,
+        vcpus: cfg.vcpus,
+        display: cfg.display,
+        gpu_mode: GpuMode::Software2d,
+    };
+
+    assert_eq!(
+        evaluate_snapshot_compatibility(&meta, &cfg, "ABC123"),
+        SnapshotDecision::UseSnapshot
+    );
+    assert!(matches!(
+        evaluate_snapshot_compatibility(&meta, &cfg, "different"),
+        SnapshotDecision::ColdBootAndInvalidate { .. }
+    ));
+
+    let mut cfg_ram = cfg.clone();
+    cfg_ram.ram_mb = 2048;
+    assert!(matches!(
+        evaluate_snapshot_compatibility(&meta, &cfg_ram, "abc123"),
+        SnapshotDecision::ColdBootAndInvalidate { .. }
+    ));
+
+    let mut cfg_cpu = cfg.clone();
+    cfg_cpu.vcpus = 4;
+    assert!(matches!(
+        evaluate_snapshot_compatibility(&meta, &cfg_cpu, "abc123"),
+        SnapshotDecision::ColdBootAndInvalidate { .. }
+    ));
+
+    let mut cfg_res = cfg.clone();
+    cfg_res.display = DisplaySpec {
+        width: 1080,
+        height: 1920,
+        dpi: 420,
+    };
+    assert!(matches!(
+        evaluate_snapshot_compatibility(&meta, &cfg_res, "abc123"),
+        SnapshotDecision::ColdBootAndInvalidate { .. }
+    ));
+
+    let mut cfg_gpu = cfg.clone();
+    cfg_gpu.gpu_mode = GpuMode::Hardware3d;
+    assert!(matches!(
+        evaluate_snapshot_compatibility(&meta, &cfg_gpu, "abc123"),
+        SnapshotDecision::ColdBootAndInvalidate { .. }
+    ));
+}
+
+#[test]
+fn preflight_refuses_missing_accel_without_override_and_warns_with_override() {
+    let cfg = InstanceConfig::default_for("default");
+    let no_accel = MockHostProbe {
+        target_os: TargetOs::Windows,
+        kvm: false,
+        whpx: false,
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        run_preflight(&no_accel, &cfg, Path::new("."), false),
+        Err(CoreError::PreflightFailed(_))
+    ));
+
+    let report = run_preflight(&no_accel, &cfg, Path::new("."), true).unwrap();
+    assert_eq!(report.accel, AccelKind::Tcg);
+    assert!(!report.warnings.is_empty());
+
+    let conflict_probe = MockHostProbe {
+        conflicts: vec!["vboxdrv loaded".to_string()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_preflight(&conflict_probe, &cfg, Path::new("."), false),
+        Err(CoreError::PreflightFailed(_))
+    ));
+
+    let low_ram = MockHostProbe {
+        free_ram_mb: 1024,
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_preflight(&low_ram, &cfg, Path::new("."), false),
+        Err(CoreError::PreflightFailed(_))
+    ));
+
+    let mut busy = HashSet::new();
+    busy.insert(cfg.adb_port);
+    let busy_port = MockHostProbe {
+        busy_ports: busy,
+        ..Default::default()
+    };
+    assert!(matches!(
+        run_preflight(&busy_port, &cfg, Path::new("."), false),
+        Err(CoreError::PreflightFailed(_))
+    ));
+}

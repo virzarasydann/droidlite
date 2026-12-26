@@ -1,0 +1,13 @@
+[package]
+name = "droidlite-display"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+droidlite-adb = { path = "../droidlite-adb" }
+thiserror = { workspace = true }
+winit = { workspace = true }
+wgpu = { workspace = true }
+pollster = { workspace = true }
+bytemuck = { workspace = true }
+png = { workspace = true }

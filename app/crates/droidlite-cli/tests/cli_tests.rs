@@ -1,0 +1,378 @@
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
+use droidlite_cli::DroidLiteApp;
+use droidlite_core::{
+    AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
+};
+use droidlite_vmm::{VmBackend, VmError, VmStartSpec, VmStatus};
+
+fn unique_paths(label: &str) -> (PathBuf, AppPaths) {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("droidlite-cli-{label}-{nanos}"));
+    fs::create_dir_all(&root).unwrap();
+    let paths =
+        AppPaths::resolve_with_env("default", None, Some(&root), TargetOs::Linux).unwrap();
+    fs::create_dir_all(&paths.base_dir).unwrap();
+    fs::create_dir_all(&paths.instance_dir).unwrap();
+    (root, paths)
+}
+
+struct MockBackend {
+    events: Rc<RefCell<Vec<String>>>,
+    start_calls: usize,
+}
+
+impl VmBackend for MockBackend {
+    fn start(&mut self, _spec: &VmStartSpec) -> Result<u32, VmError> {
+        self.start_calls += 1;
+        self.events.borrow_mut().push("vm_start".to_string());
+        Ok(1234)
+    }
+
+    fn stop(&mut self) -> Result<(), VmError> {
+        self.events.borrow_mut().push("vm_stop".to_string());
+        Ok(())
+    }
+
+    fn kill(&mut self) -> Result<(), VmError> {
+        self.events.borrow_mut().push("vm_kill".to_string());
+        Ok(())
+    }
+
+    fn save_snapshot(&mut self, tag: &str) -> Result<(), VmError> {
+        self.events.borrow_mut().push(format!("savevm:{tag}"));
+        Ok(())
+    }
+
+    fn load_snapshot(&mut self, tag: &str) -> Result<(), VmError> {
+        self.events.borrow_mut().push(format!("loadvm:{tag}"));
+        Ok(())
+    }
+
+    fn health_status(&mut self) -> VmStatus {
+        VmStatus::Stopped
+    }
+}
+
+struct MockRunner {
+    events: Rc<RefCell<Vec<String>>>,
+    responses: RefCell<VecDeque<CommandOutput>>,
+}
+
+impl CommandRunner for MockRunner {
+    fn run(&self, program: &Path, args: &[OsString]) -> Result<CommandOutput, AdbError> {
+        let joined = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.events
+            .borrow_mut()
+            .push(format!("{}:{joined}", program.display()));
+        Ok(self.responses.borrow_mut().pop_front().unwrap_or(CommandOutput {
+            status_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        }))
+    }
+}
+
+struct MockProbe {
+    kvm: bool,
+}
+
+impl HostProbe for MockProbe {
+    fn target_os(&self) -> TargetOs {
+        TargetOs::Linux
+    }
+    fn has_kvm(&self) -> bool {
+        self.kvm
+    }
+    fn has_whpx(&self) -> bool {
+        false
+    }
+    fn hypervisor_conflicts(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn free_ram_mb(&self) -> u64 {
+        8192
+    }
+    fn free_disk_mb(&self, _path: &Path) -> u64 {
+        10240
+    }
+    fn is_port_free(&self, _port: u16) -> bool {
+        true
+    }
+}
+
+struct MockOverlay {
+    events: Rc<RefCell<Vec<String>>>,
+}
+
+impl OverlayRunner for MockOverlay {
+    fn run_qemu_img(&self, args: &[String]) -> Result<(), CoreError> {
+        self.events
+            .borrow_mut()
+            .push(format!("qemu-img:{}", args.join(" ")));
+        Ok(())
+    }
+}
+
+struct MockPids(HashSet<u32>);
+
+impl PidChecker for MockPids {
+    fn is_alive(&self, pid: u32) -> bool {
+        self.0.contains(&pid)
+    }
+}
+
+fn ok(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        status_code: 0,
+        stdout: stdout.to_string(),
+        stderr: String::new(),
+    }
+}
+
+#[test]
+fn start_runs_preflight_vm_adb_boot_tuning_and_clean_stop() {
+    let (root, paths) = unique_paths("start-stop");
+    let cfg = InstanceConfig::default_for("default");
+    cfg.save(&paths.config_path).unwrap();
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events: Rc::clone(&events),
+        responses: RefCell::new(VecDeque::from([
+            ok("connected to 127.0.0.1:5555"),
+            ok("List of devices attached\n127.0.0.1:5555\tdevice\n"),
+            ok("1\n"),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+            ok(""),
+        ])),
+    };
+    let mut app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    )
+    .with_pid_checker(MockPids(HashSet::new()))
+    .with_boot_timing(Duration::from_millis(200), Duration::from_millis(5));
+
+    app.start(&paths, &cfg, false, false, false).unwrap();
+    assert!(paths.lock_path.exists());
+    app.stop(&paths, None).unwrap();
+    assert!(!paths.lock_path.exists());
+
+    let log = events.borrow();
+    let vm_start_idx = log.iter().position(|e| e == "vm_start").unwrap();
+    let connect_idx = log.iter().position(|e| e.contains("connect 127.0.0.1:5555")).unwrap();
+    let boot_idx = log.iter().position(|e| e.contains("getprop sys.boot_completed")).unwrap();
+    let anim_idx = log.iter().position(|e| e.contains("window_animation_scale 0")).unwrap();
+    let disconnect_idx = log.iter().position(|e| e.contains("disconnect 127.0.0.1:5555")).unwrap();
+    let vm_stop_idx = log.iter().position(|e| e == "vm_stop").unwrap();
+
+    assert!(vm_start_idx < connect_idx);
+    assert!(connect_idx < boot_idx);
+    assert!(boot_idx < anim_idx);
+    assert!(anim_idx < disconnect_idx);
+    assert!(disconnect_idx < vm_stop_idx);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn start_rejects_quick_boot_when_gpu_mode_is_hardware_3d() {
+    let (root, paths) = unique_paths("qb-reject");
+    let mut cfg = InstanceConfig::default_for("default");
+    cfg.gpu_mode = GpuMode::Hardware3d;
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events: Rc::clone(&events),
+        responses: RefCell::new(VecDeque::new()),
+    };
+    let mut app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    );
+
+    let err = app.start(&paths, &cfg, true, false, false).unwrap_err();
+    assert!(err.contains("hardware3d") || err.contains("Quick Boot"));
+    assert!(events.borrow().is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn reset_requires_confirmation_and_wipes_overlay_when_confirmed() {
+    let (root, paths) = unique_paths("reset");
+    let cfg = InstanceConfig::default_for("default");
+    cfg.save(&paths.config_path).unwrap();
+    fs::write(&paths.overlay_path, b"old-userdata").unwrap();
+    fs::write(&paths.snapshot_meta_path, b"old-snap").unwrap();
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events: Rc::clone(&events),
+        responses: RefCell::new(VecDeque::new()),
+    };
+    let mut app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    )
+    .with_overlay_runner(MockOverlay {
+        events: Rc::clone(&events),
+    });
+
+    assert!(app.reset(&paths, &cfg, false).is_err());
+    assert!(paths.overlay_path.exists());
+
+    app.reset(&paths, &cfg, true).unwrap();
+    assert!(!paths.overlay_path.exists());
+    assert!(!paths.snapshot_meta_path.exists());
+    let log = events.borrow();
+    assert!(log.iter().any(|e| e == "vm_stop"));
+    assert!(log.iter().any(|e| e.starts_with("qemu-img:create")));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doctor_reports_hypervisor_adb_flutter_and_image_status() {
+    let (root, paths) = unique_paths("doctor");
+    let cfg = InstanceConfig::default_for("default");
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events,
+        responses: RefCell::new(VecDeque::from([ok(
+            r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#,
+        )])),
+    };
+    let app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    )
+    .with_flutter_bin(Some(PathBuf::from("flutter")));
+
+    let checks = app.doctor(&paths, &cfg);
+    let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+    for expected in [
+        "hypervisor",
+        "ram",
+        "disk",
+        "adb",
+        "flutter_devices",
+        "base_image",
+        "stale_lock",
+    ] {
+        assert!(names.contains(&expected), "missing doctor check: {expected}");
+    }
+    let flutter = checks.iter().find(|c| c.name == "flutter_devices").unwrap();
+    assert!(flutter.ok);
+    let base = checks.iter().find(|c| c.name == "base_image").unwrap();
+    assert!(!base.ok);
+    for extra in ["qemu", "ffmpeg_decoder", "scrcpy_server"] {
+        assert!(names.contains(&extra), "missing extra doctor check: {extra}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prepare_flutter_session_applies_tuning_reverses_and_waits_for_flutter() {
+    let (root, paths) = unique_paths("flutter-prep");
+    let cfg = InstanceConfig::default_for("default");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events: Rc::clone(&events),
+        responses: RefCell::new(VecDeque::from([
+            ok(""), // window_animation_scale
+            ok(""), // transition_animation_scale
+            ok(""), // animator_duration_scale
+            ok(""), // screen_off_timeout
+            ok(""), // stay_on_while_plugged_in
+            ok(""), // debug.hwui.renderer skiagl
+            ok(""), // reverse 3000
+            ok(r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#),
+        ])),
+    };
+    let app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    )
+    .with_flutter_bin(Some(PathBuf::from("flutter")))
+    .with_boot_timing(Duration::from_millis(200), Duration::from_millis(5));
+
+    app.prepare_flutter_session(&cfg, &[3000]).unwrap();
+    let log = events.borrow();
+    assert!(log.iter().any(|e| e.contains("debug.hwui.renderer skiagl")));
+    assert!(log.iter().any(|e| e.contains("reverse tcp:3000 tcp:3000")));
+    assert!(log.iter().any(|e| e.contains("devices --machine")));
+    let _ = paths;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cleanup_stale_adb_disconnects_offline_device() {
+    let (root, _paths) = unique_paths("cleanup-adb");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let backend = MockBackend {
+        events: Rc::clone(&events),
+        start_calls: 0,
+    };
+    let runner = MockRunner {
+        events: Rc::clone(&events),
+        responses: RefCell::new(VecDeque::from([
+            ok("List of devices attached\n127.0.0.1:5555\toffline\n"),
+            ok(""),
+        ])),
+    };
+    let app = DroidLiteApp::new(
+        backend,
+        AdbClient::new(PathBuf::from("adb"), runner),
+        MockProbe { kvm: true },
+    );
+
+    assert_eq!(app.cleanup_stale_adb(5555).unwrap(), 1);
+    assert!(events.borrow().iter().any(|e| e.contains("disconnect 127.0.0.1:5555")));
+    let _ = fs::remove_dir_all(&root);
+}

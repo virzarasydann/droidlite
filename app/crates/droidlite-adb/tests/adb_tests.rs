@@ -1,0 +1,389 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use droidlite_adb::{
+    apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_run_args,
+    cleanup_stale_adb_endpoints, find_adb_binary_in, find_flutter_binary_in,
+    setup_flutter_port_reverses, wait_for_boot_completed, wait_for_flutter_device, AdbClient,
+    AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
+};
+
+struct MockCommandRunner {
+    calls: RefCell<Vec<(PathBuf, Vec<OsString>)>>,
+    responses: RefCell<VecDeque<CommandOutput>>,
+}
+
+impl MockCommandRunner {
+    fn new(responses: Vec<CommandOutput>) -> Self {
+        Self {
+            calls: RefCell::new(Vec::new()),
+            responses: RefCell::new(responses.into()),
+        }
+    }
+
+    fn ok(stdout: &str) -> CommandOutput {
+        CommandOutput {
+            status_code: 0,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+}
+
+impl CommandRunner for MockCommandRunner {
+    fn run(&self, program: &Path, args: &[OsString]) -> Result<CommandOutput, AdbError> {
+        self.calls
+            .borrow_mut()
+            .push((program.to_path_buf(), args.to_vec()));
+        Ok(self
+            .responses
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| Self::ok("")))
+    }
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("droidlite-adb-{label}-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn find_adb_falls_back_to_bundled_dir() {
+    let dir = unique_temp_dir("discover");
+    let bundled = dir.join("bundled");
+    fs::create_dir_all(&bundled).unwrap();
+    let name = if cfg!(target_os = "windows") {
+        "adb.exe"
+    } else {
+        "adb"
+    };
+    let bundled_adb = bundled.join(name);
+    fs::write(&bundled_adb, b"").unwrap();
+
+    let found = find_adb_binary_in(Some(OsString::from("").as_os_str()), Some(&bundled)).unwrap();
+    assert_eq!(found, bundled_adb);
+
+    let path_dir = dir.join("path_bin");
+    fs::create_dir_all(&path_dir).unwrap();
+    let path_adb = path_dir.join(name);
+    fs::write(&path_adb, b"").unwrap();
+    let joined = std::env::join_paths([&path_dir]).unwrap();
+    let from_path = find_adb_binary_in(Some(&joined), Some(&bundled)).unwrap();
+    assert_eq!(from_path, path_adb);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_distinguishes_device_unauthorized_and_offline() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("connected to 127.0.0.1:5557"),
+        MockCommandRunner::ok("List of devices attached\n127.0.0.1:5557\tdevice\n"),
+        MockCommandRunner::ok("connected to 127.0.0.1:5557"),
+        MockCommandRunner::ok("List of devices attached\n127.0.0.1:5557\tunauthorized\n"),
+        MockCommandRunner::ok("connected to 127.0.0.1:5557"),
+        MockCommandRunner::ok("List of devices attached\n127.0.0.1:5557\toffline\n"),
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+
+    assert_eq!(client.connect(5557).unwrap(), AdbDeviceState::Device);
+    let unauth = client.connect(5557).unwrap();
+    assert_eq!(unauth, AdbDeviceState::Unauthorized);
+    assert!(unauth.to_string().contains("Always allow"));
+    assert_eq!(client.connect(5557).unwrap(), AdbDeviceState::Offline);
+}
+
+#[test]
+fn disconnect_sends_exact_loopback_serial() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok("")]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    client.disconnect(5557).unwrap();
+    let calls = client.runner().calls.borrow();
+    assert_eq!(
+        calls[0].1,
+        vec![OsString::from("disconnect"), OsString::from("127.0.0.1:5557")]
+    );
+}
+
+#[test]
+fn push_and_forward_pass_exact_adb_args() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok(""),
+        MockCommandRunner::ok("27183"),
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let local = Path::new("/tmp/scrcpy server 日本語.jar");
+    client
+        .push("127.0.0.1:5557", local, "/data/local/tmp/scrcpy-server.jar")
+        .unwrap();
+    client
+        .forward_tcp_to_localabstract("127.0.0.1:5557", 27183, "scrcpy")
+        .unwrap();
+
+    let calls = client.runner().calls.borrow();
+    assert_eq!(
+        calls[0].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("127.0.0.1:5557"),
+            OsString::from("push"),
+            local.as_os_str().to_os_string(),
+            OsString::from("/data/local/tmp/scrcpy-server.jar"),
+        ]
+    );
+    assert_eq!(
+        calls[1].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("127.0.0.1:5557"),
+            OsString::from("forward"),
+            OsString::from("tcp:27183"),
+            OsString::from("localabstract:scrcpy"),
+        ]
+    );
+}
+
+#[test]
+fn install_apk_rejects_non_apk_and_preserves_spaces_and_unicode() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok("Success")]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+
+    assert!(matches!(
+        client.install_apk("127.0.0.1:5557", Path::new("/tmp/readme.txt")),
+        Err(AdbError::InvalidApk(_))
+    ));
+
+    let apk = Path::new("/tmp/aplikasi saya 日本語.apk");
+    client.install_apk("127.0.0.1:5557", apk).unwrap();
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("127.0.0.1:5557"),
+            OsString::from("install"),
+            OsString::from("-r"),
+            OsString::from("-t"),
+            apk.as_os_str().to_os_string(),
+        ]
+    );
+}
+
+#[test]
+fn wait_for_boot_completed_polls_and_times_out() {
+    let ok_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("1\n"),
+    ]);
+    let ok_client = AdbClient::new(PathBuf::from("adb"), ok_runner);
+    wait_for_boot_completed(
+        &ok_client,
+        "127.0.0.1:5557",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+
+    let timeout_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+    ]);
+    let timeout_client = AdbClient::new(PathBuf::from("adb"), timeout_runner);
+    let err = wait_for_boot_completed(
+        &timeout_client,
+        "127.0.0.1:5557",
+        Duration::from_millis(20),
+        Duration::from_millis(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err, AdbError::BootTimeout { .. }));
+}
+
+#[test]
+fn apply_runtime_tuning_sets_zero_animations_and_disables_packages() {
+    let runner = MockCommandRunner::new(vec![]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let opts = RuntimeTuningOptions {
+        disable_animations: true,
+        long_screen_timeout: true,
+        disable_packages: vec!["com.android.dialer".to_string()],
+    };
+    apply_runtime_tuning(&client, "127.0.0.1:5557", &opts).unwrap();
+
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls.len(), 5);
+    let joined: Vec<String> = calls
+        .iter()
+        .map(|(_, args)| {
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert!(joined[0].contains("settings put global window_animation_scale 0"));
+    assert!(joined[1].contains("settings put global transition_animation_scale 0"));
+    assert!(joined[2].contains("settings put global animator_duration_scale 0"));
+    assert!(joined[3].contains("settings put system screen_off_timeout 2147483647"));
+    assert!(joined[4].contains("pm disable-user --user 0 com.android.dialer"));
+}
+
+#[test]
+fn list_flutter_devices_parses_machine_json() {
+    let json = r#"[
+      {"id":"127.0.0.1:5557","name":"DroidLite AOSP 13","targetPlatform":"android-x64"}
+    ]"#;
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok(json)]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let devs = client.list_flutter_devices(Path::new("flutter")).unwrap();
+    assert_eq!(devs.len(), 1);
+    assert_eq!(devs[0].id, "127.0.0.1:5557");
+    assert_eq!(devs[0].target_platform, "android-x64");
+}
+
+#[test]
+fn find_flutter_binary_falls_back_to_bundled_dir() {
+    let dir = unique_temp_dir("flutter-discover");
+    let bundled = dir.join("bundled");
+    fs::create_dir_all(&bundled).unwrap();
+    let name = if cfg!(target_os = "windows") {
+        "flutter.bat"
+    } else {
+        "flutter"
+    };
+    let bin = bundled.join(name);
+    fs::write(&bin, b"").unwrap();
+
+    let found = find_flutter_binary_in(Some(OsString::from("").as_os_str()), Some(&bundled)).unwrap();
+    assert_eq!(found, bin);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wait_for_flutter_device_polls_and_times_out() {
+    let ok_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("[]"),
+        MockCommandRunner::ok(
+            r#"[{"id":"127.0.0.1:5555","name":"DroidLite","targetPlatform":"android-x64"}]"#,
+        ),
+    ]);
+    let ok_client = AdbClient::new(PathBuf::from("adb"), ok_runner);
+    let dev = wait_for_flutter_device(
+        &ok_client,
+        Path::new("flutter"),
+        "127.0.0.1:5555",
+        Duration::from_millis(200),
+        Duration::from_millis(5),
+    )
+    .unwrap();
+    assert_eq!(dev.id, "127.0.0.1:5555");
+
+    let timeout_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("[]"),
+        MockCommandRunner::ok("[]"),
+    ]);
+    let timeout_client = AdbClient::new(PathBuf::from("adb"), timeout_runner);
+    assert!(matches!(
+        wait_for_flutter_device(
+            &timeout_client,
+            Path::new("flutter"),
+            "127.0.0.1:5555",
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+        ),
+        Err(AdbError::BootTimeout { .. })
+    ));
+}
+
+#[test]
+fn cleanup_stale_adb_endpoints_disconnects_offline_only() {
+    let offline_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("List of devices attached\n127.0.0.1:5555\toffline\n"),
+        MockCommandRunner::ok(""),
+    ]);
+    let offline_client = AdbClient::new(PathBuf::from("adb"), offline_runner);
+    assert_eq!(cleanup_stale_adb_endpoints(&offline_client, 5555).unwrap(), 1);
+    assert_eq!(offline_client.runner().calls.borrow().len(), 2);
+
+    let healthy_runner = MockCommandRunner::new(vec![MockCommandRunner::ok(
+        "List of devices attached\n127.0.0.1:5555\tdevice\n",
+    )]);
+    let healthy_client = AdbClient::new(PathBuf::from("adb"), healthy_runner);
+    assert_eq!(cleanup_stale_adb_endpoints(&healthy_client, 5555).unwrap(), 0);
+    assert_eq!(healthy_client.runner().calls.borrow().len(), 1);
+}
+
+#[test]
+fn setup_flutter_port_reverses_and_build_run_args() {
+    let runner = MockCommandRunner::new(vec![]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    setup_flutter_port_reverses(&client, "127.0.0.1:5555", &[3000, 8080]).unwrap();
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("127.0.0.1:5555"),
+            OsString::from("reverse"),
+            OsString::from("tcp:3000"),
+            OsString::from("tcp:3000"),
+        ]
+    );
+    assert_eq!(
+        calls[1].1,
+        vec![
+            OsString::from("-s"),
+            OsString::from("127.0.0.1:5555"),
+            OsString::from("reverse"),
+            OsString::from("tcp:8080"),
+            OsString::from("tcp:8080"),
+        ]
+    );
+
+    let run_args = build_flutter_run_args("127.0.0.1:5555", &["--hot".to_string()]);
+    assert_eq!(
+        run_args,
+        vec![
+            OsString::from("run"),
+            OsString::from("-d"),
+            OsString::from("127.0.0.1:5555"),
+            OsString::from("--hot"),
+        ]
+    );
+}
+
+#[test]
+fn apply_flutter_performance_tuning_includes_stay_on_and_skiagl() {
+    let runner = MockCommandRunner::new(vec![]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    apply_flutter_performance_tuning(&client, "127.0.0.1:5555").unwrap();
+    let calls = client.runner().calls.borrow();
+    let joined: Vec<String> = calls
+        .iter()
+        .map(|(_, args)| {
+            args.iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("settings put global stay_on_while_plugged_in 7")));
+    assert!(joined
+        .iter()
+        .any(|c| c.contains("setprop debug.hwui.renderer skiagl")));
+}

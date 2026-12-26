@@ -1,0 +1,42 @@
+# Rust / Cargo build outputs (keep Cargo.lock for binary application)
+target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Windows installer & release artifacts
+dist/
+installer/windows/output/
+*.exe
+*.msi
+*.zip
+
+# Craft Anything local workspace, logs & screenshots
+build-activity.log
+craft.json
+feed.json
+usage.json
+checks/
+inbox/
+pinned/
+capture/
+reference/
+investigation.cany/
+app/shots/
+
+# VM images & runtime logs
+*.qcow2
+*.img
+*.log
+
+# OS, Editor & Environment files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.env
+.env.*

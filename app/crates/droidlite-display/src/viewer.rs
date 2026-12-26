@@ -1,0 +1,516 @@
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ControlFlow, EventLoop};
+use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::window::{Window, WindowAttributes};
+
+use crate::clipboard::get_host_clipboard;
+use crate::decoder::{DecoderChain, VideoFrame};
+use crate::input::{ControlMessage, TouchAction};
+use crate::render::{render_ui_frame, Canvas, WgpuRenderer};
+use crate::stream::{ScrcpyStreamHandle, StreamState};
+use crate::{DisplayConfig, DisplayError};
+
+pub const TOOLBAR_HEIGHT_PX: u32 = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarButton {
+    Back,
+    Home,
+    Recents,
+    Rotate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewerEvent {
+    Control(ControlMessage),
+    DropApk(PathBuf),
+    CloseRequested,
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewerStatusInfo {
+    pub accel_ready: bool,
+    pub qemu_ready: bool,
+    pub adb_ready: bool,
+    pub ffmpeg_ready: bool,
+    pub scrcpy_ready: bool,
+    pub hypervisor_label: String,
+    pub host_resources_label: String,
+    pub instance_label: String,
+    pub display_gpu_label: String,
+    pub adb_label: String,
+    pub flutter_label: String,
+    pub stream_label: String,
+}
+
+impl Default for ViewerStatusInfo {
+    fn default() -> Self {
+        Self {
+            accel_ready: false,
+            qemu_ready: false,
+            adb_ready: false,
+            ffmpeg_ready: false,
+            scrcpy_ready: false,
+            hypervisor_label: "WHPX/KVM not detected".to_string(),
+            host_resources_label: "RAM/disk standby".to_string(),
+            instance_label: "default · 2 vCPU · 1536 MB".to_string(),
+            display_gpu_label: "720x1280@320 · hardware3d".to_string(),
+            adb_label: "127.0.0.1:5555 · offline".to_string(),
+            flutter_label: "flutter CLI optional".to_string(),
+            stream_label: "60 FPS H.264 standby".to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ViewerOptions {
+    pub screenshot_path: Option<PathBuf>,
+    pub screenshot_frames: u64,
+    pub status: ViewerStatusInfo,
+    pub stream: Option<Arc<ScrcpyStreamHandle>>,
+}
+
+impl Default for ViewerOptions {
+    fn default() -> Self {
+        Self {
+            screenshot_path: None,
+            screenshot_frames: 120,
+            status: ViewerStatusInfo::default(),
+            stream: None,
+        }
+    }
+}
+
+pub fn validate_dropped_apk(path: &Path) -> Result<PathBuf, DisplayError> {
+    if path.is_dir() {
+        return Err(DisplayError::InvalidApk(format!(
+            "Dropped path is a directory, not an .apk file: {}",
+            path.display()
+        )));
+    }
+    let is_apk = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("apk"));
+    if !is_apk {
+        return Err(DisplayError::InvalidApk(format!(
+            "Only .apk files can be dropped for install, got: {}",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+pub fn hit_test_toolbar(win_pos: (f32, f32), win_size: (u32, u32)) -> Option<ToolbarButton> {
+    let (win_w, win_h) = win_size;
+    if win_w == 0 || win_h < TOOLBAR_HEIGHT_PX {
+        return None;
+    }
+    let (x, y) = win_pos;
+    let toolbar_top = (win_h - TOOLBAR_HEIGHT_PX) as f32;
+    if x < 0.0 || x >= win_w as f32 || y < toolbar_top || y >= win_h as f32 {
+        return None;
+    }
+    let quarter = win_w as f32 / 4.0;
+    let index = (x / quarter).floor() as i32;
+    match index {
+        0 => Some(ToolbarButton::Back),
+        1 => Some(ToolbarButton::Home),
+        2 => Some(ToolbarButton::Recents),
+        3 => Some(ToolbarButton::Rotate),
+        _ => None,
+    }
+}
+
+pub fn toolbar_button_event(btn: ToolbarButton) -> ViewerEvent {
+    match btn {
+        ToolbarButton::Back => ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: true,
+        }),
+        ToolbarButton::Home => ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: true,
+        }),
+        ToolbarButton::Recents => ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: true,
+        }),
+        ToolbarButton::Rotate => ViewerEvent::Control(ControlMessage::Rotate),
+    }
+}
+
+pub fn map_pointer_to_guest(
+    win_pos: (f32, f32),
+    win_size: (u32, u32),
+    guest_size: (u32, u32),
+) -> Option<(u32, u32)> {
+    let (win_w, win_h) = win_size;
+    let (guest_w, guest_h) = guest_size;
+    if win_w == 0 || win_h <= TOOLBAR_HEIGHT_PX || guest_w == 0 || guest_h == 0 {
+        return None;
+    }
+
+    let area_w = win_w as f32;
+    let area_h = (win_h - TOOLBAR_HEIGHT_PX) as f32;
+    let scale = (area_w / guest_w as f32).min(area_h / guest_h as f32);
+    let draw_w = guest_w as f32 * scale;
+    let draw_h = guest_h as f32 * scale;
+    let off_x = (area_w - draw_w) / 2.0;
+    let off_y = (area_h - draw_h) / 2.0;
+
+    let (px, py) = win_pos;
+    if px < off_x || px > off_x + draw_w || py < off_y || py > off_y + draw_h {
+        return None;
+    }
+
+    let norm_x = ((px - off_x) / draw_w).clamp(0.0, 1.0);
+    let norm_y = ((py - off_y) / draw_h).clamp(0.0, 1.0);
+    let gx = (norm_x * guest_w as f32).round().min(guest_w as f32) as u32;
+    let gy = (norm_y * guest_h as f32).round().min(guest_h as f32) as u32;
+    Some((gx, gy))
+}
+
+pub fn run_viewer(
+    cfg: DisplayConfig,
+    decoder: DecoderChain,
+    on_event: Box<dyn FnMut(ViewerEvent) + Send>,
+) -> Result<(), DisplayError> {
+    run_viewer_with_options(cfg, decoder, ViewerOptions::default(), on_event)
+}
+
+pub fn run_viewer_with_options(
+    _cfg: DisplayConfig,
+    _decoder: DecoderChain,
+    options: ViewerOptions,
+    mut on_event: Box<dyn FnMut(ViewerEvent) + Send>,
+) -> Result<(), DisplayError> {
+    let mut builder = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        if options.screenshot_path.is_some() {
+            builder.with_activate_ignoring_other_apps(false);
+        }
+    }
+    let event_loop = builder
+        .build()
+        .map_err(|e| DisplayError::Io(format!("Failed to create event loop: {e}")))?;
+    event_loop.set_control_flow(ControlFlow::Poll);
+
+    let capture_mode = options.screenshot_path.is_some();
+    let mut attrs = WindowAttributes::default()
+        .with_title("DroidLite — AOSP 13 x86_64")
+        .with_inner_size(LogicalSize::new(440.0, 820.0));
+    if capture_mode {
+        attrs = attrs.with_active(false);
+        #[cfg(target_os = "windows")]
+        {
+            use winit::window::WindowLevel;
+            attrs = attrs.with_window_level(WindowLevel::AlwaysOnBottom);
+        }
+    }
+
+    #[allow(deprecated)]
+    let window: &'static Window = Box::leak(Box::new(
+        event_loop
+            .create_window(attrs)
+            .map_err(|e| DisplayError::Io(format!("Failed to create window: {e}")))?,
+    ));
+
+    let init_size = window.inner_size();
+    let mut renderer = WgpuRenderer::new(window, init_size.width, init_size.height)?;
+    let mut canvas = Canvas::new(init_size.width.max(1), init_size.height.max(1));
+
+    let mut guest_size = (720u32, 1280u32);
+    let mut landscape = false;
+    let mut cursor_pos = (0.0f32, 0.0f32);
+    let mut pointer_down = false;
+    let mut modifiers = ModifiersState::empty();
+    let mut hovered_btn = None;
+    let mut active_btn = None;
+    let mut toast: Option<String> = None;
+    let mut frame_idx: u64 = 0;
+    let mut current_live_frame: Option<VideoFrame> = None;
+    let mut last_frame_seq: u64 = 0;
+    let first_err: Arc<Mutex<Option<DisplayError>>> = Arc::new(Mutex::new(None));
+    let first_err_cb = Arc::clone(&first_err);
+    let screenshot_path = options.screenshot_path.clone();
+    let screenshot_frames = options.screenshot_frames.max(1);
+    let status = options.status.clone();
+    let stream_opt = options.stream.clone();
+
+    let dispatch_control = |msg: ControlMessage, stream_ref: &Option<Arc<ScrcpyStreamHandle>>| {
+        if let Some(stream) = stream_ref {
+            let _ = stream.send_control(&msg);
+        }
+        msg
+    };
+
+    #[allow(deprecated)]
+    let loop_res = event_loop.run(move |event, elwt| match event {
+        Event::WindowEvent { event, .. } => match event {
+            WindowEvent::CloseRequested => {
+                on_event(ViewerEvent::CloseRequested);
+                elwt.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                renderer.resize(new_size.width, new_size.height);
+                canvas.resize(new_size.width, new_size.height);
+                window.request_redraw();
+            }
+            WindowEvent::ModifiersChanged(new_mods) => {
+                modifiers = new_mods.state();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                cursor_pos = (position.x as f32, position.y as f32);
+                let size = window.inner_size();
+                let win_size = (size.width, size.height);
+                hovered_btn = hit_test_toolbar(cursor_pos, win_size);
+                if pointer_down {
+                    if let Some((gx, gy)) = map_pointer_to_guest(cursor_pos, win_size, guest_size) {
+                        let msg = dispatch_control(
+                            ControlMessage::Touch {
+                                action: TouchAction::Move,
+                                x: gx,
+                                y: gy,
+                                width: guest_size.0 as u16,
+                                height: guest_size.1 as u16,
+                            },
+                            &stream_opt,
+                        );
+                        on_event(ViewerEvent::Control(msg));
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let size = window.inner_size();
+                let win_size = (size.width, size.height);
+                if let Some((gx, gy)) = map_pointer_to_guest(cursor_pos, win_size, guest_size) {
+                    let (dx, dy) = match delta {
+                        MouseScrollDelta::LineDelta(x, y) => {
+                            ((x * 1.0).round() as i16, (y * 1.0).round() as i16)
+                        }
+                        MouseScrollDelta::PixelDelta(pos) => (
+                            (pos.x / 20.0).round().clamp(-16.0, 16.0) as i16,
+                            (pos.y / 20.0).round().clamp(-16.0, 16.0) as i16,
+                        ),
+                    };
+                    if dx != 0 || dy != 0 {
+                        let msg = dispatch_control(
+                            ControlMessage::Scroll {
+                                x: gx,
+                                y: gy,
+                                width: guest_size.0 as u16,
+                                height: guest_size.1 as u16,
+                                dx,
+                                dy,
+                            },
+                            &stream_opt,
+                        );
+                        on_event(ViewerEvent::Control(msg));
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                let size = window.inner_size();
+                let win_size = (size.width, size.height);
+                match state {
+                    ElementState::Pressed => {
+                        if let Some(btn) = hit_test_toolbar(cursor_pos, win_size) {
+                            active_btn = Some(btn);
+                            if btn == ToolbarButton::Rotate {
+                                landscape = !landscape;
+                                guest_size = if landscape { (1280, 720) } else { (720, 1280) };
+                                toast = Some(format!(
+                                    "Rotated: {}x{}",
+                                    guest_size.0, guest_size.1
+                                ));
+                            } else {
+                                toast = Some(format!("Key: {btn:?}"));
+                            }
+                            let ev = toolbar_button_event(btn);
+                            if let ViewerEvent::Control(ref msg) = ev {
+                                if let Some(stream) = &stream_opt {
+                                    let _ = stream.send_control(msg);
+                                }
+                            }
+                            on_event(ev);
+                        } else if let Some((gx, gy)) =
+                            map_pointer_to_guest(cursor_pos, win_size, guest_size)
+                        {
+                            pointer_down = true;
+                            toast = Some(format!("Tap ({gx}, {gy})"));
+                            let msg = dispatch_control(
+                                ControlMessage::Touch {
+                                    action: TouchAction::Down,
+                                    x: gx,
+                                    y: gy,
+                                    width: guest_size.0 as u16,
+                                    height: guest_size.1 as u16,
+                                },
+                                &stream_opt,
+                            );
+                            on_event(ViewerEvent::Control(msg));
+                        }
+                    }
+                    ElementState::Released => {
+                        active_btn = None;
+                        if pointer_down {
+                            pointer_down = false;
+                            if let Some((gx, gy)) =
+                                map_pointer_to_guest(cursor_pos, win_size, guest_size)
+                            {
+                                let msg = dispatch_control(
+                                    ControlMessage::Touch {
+                                        action: TouchAction::Up,
+                                        x: gx,
+                                        y: gy,
+                                        width: guest_size.0 as u16,
+                                        height: guest_size.1 as u16,
+                                    },
+                                    &stream_opt,
+                                );
+                                on_event(ViewerEvent::Control(msg));
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. } if key_ev.state == ElementState::Pressed => {
+                let ctrl = modifiers.control_key() || modifiers.super_key();
+                if ctrl {
+                    if let Key::Character(ref ch) = key_ev.logical_key {
+                        if ch.eq_ignore_ascii_case("v") {
+                            if let Some(clip) = get_host_clipboard() {
+                                toast = Some("Clipboard pasted".to_string());
+                                let msg = dispatch_control(
+                                    ControlMessage::SetClipboard {
+                                        text: clip,
+                                        paste: true,
+                                    },
+                                    &stream_opt,
+                                );
+                                on_event(ViewerEvent::Control(msg));
+                                return;
+                            }
+                        }
+                    }
+                }
+                let mapped_keycode = match key_ev.logical_key {
+                    Key::Named(NamedKey::Escape) => Some((4u32, "Back")),
+                    Key::Named(NamedKey::Home) => Some((3u32, "Home")),
+                    Key::Named(NamedKey::Backspace) => Some((67u32, "Backspace")),
+                    Key::Named(NamedKey::Enter) => Some((66u32, "Enter")),
+                    Key::Named(NamedKey::Tab) => Some((61u32, "Tab")),
+                    Key::Named(NamedKey::ArrowUp) => Some((19u32, "Up")),
+                    Key::Named(NamedKey::ArrowDown) => Some((20u32, "Down")),
+                    Key::Named(NamedKey::ArrowLeft) => Some((21u32, "Left")),
+                    Key::Named(NamedKey::ArrowRight) => Some((22u32, "Right")),
+                    _ => None,
+                };
+                if let Some((keycode, label)) = mapped_keycode {
+                    if matches!(keycode, 3 | 4) {
+                        toast = Some(format!("Key: {label}"));
+                    }
+                    let msg = dispatch_control(
+                        ControlMessage::Keycode {
+                            keycode,
+                            down: true,
+                        },
+                        &stream_opt,
+                    );
+                    on_event(ViewerEvent::Control(msg));
+                } else if !ctrl {
+                    if let Some(txt) = key_ev.text.as_deref() {
+                        if !txt.is_empty() && !txt.chars().all(|c| c.is_control()) {
+                            if let Some(stream) = &stream_opt {
+                                let _ = stream.send_text(txt);
+                            }
+                        }
+                    }
+                }
+            }
+            WindowEvent::DroppedFile(path) => match validate_dropped_apk(&path) {
+                Ok(valid) => {
+                    toast = Some(format!(
+                        "APK queued: {}",
+                        valid.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk")
+                    ));
+                    on_event(ViewerEvent::DropApk(valid));
+                }
+                Err(e) => {
+                    toast = Some(format!("Rejected: {}", e));
+                }
+            },
+            WindowEvent::RedrawRequested => {
+                let stream_state = if let Some(stream) = &stream_opt {
+                    if let Some((seq, frame)) = stream.take_if_newer(last_frame_seq) {
+                        last_frame_seq = seq;
+                        guest_size = (frame.width.max(1), frame.height.max(1));
+                        landscape = guest_size.0 > guest_size.1;
+                        current_live_frame = Some(frame);
+                    }
+                    stream.state()
+                } else {
+                    StreamState::Standby
+                };
+
+                render_ui_frame(
+                    &mut canvas,
+                    &status,
+                    guest_size,
+                    hovered_btn,
+                    active_btn,
+                    toast.as_deref(),
+                    frame_idx,
+                    landscape,
+                    current_live_frame.as_ref(),
+                    &stream_state,
+                );
+                if let Err(e) = renderer.render(&canvas) {
+                    if let Ok(mut slot) = first_err_cb.lock() {
+                        *slot = Some(e);
+                    }
+                    elwt.exit();
+                    return;
+                }
+                frame_idx += 1;
+                if let Some(ref target_path) = screenshot_path {
+                    if frame_idx >= screenshot_frames {
+                        if let Err(e) = renderer.capture_png(&canvas, target_path) {
+                            if let Ok(mut slot) = first_err_cb.lock() {
+                                *slot = Some(e);
+                            }
+                        }
+                        elwt.exit();
+                    }
+                }
+            }
+            _ => {}
+        },
+        Event::AboutToWait => {
+            if capture_mode {
+                elwt.set_control_flow(ControlFlow::Poll);
+            } else {
+                elwt.set_control_flow(ControlFlow::WaitUntil(
+                    Instant::now() + Duration::from_millis(16),
+                ));
+            }
+            window.request_redraw();
+        }
+        _ => {}
+    });
+
+    if let Ok(mut slot) = first_err.lock() {
+        if let Some(err) = slot.take() {
+            return Err(err);
+        }
+    }
+    loop_res.map_err(|e| DisplayError::Io(format!("Event loop error: {e}")))
+}

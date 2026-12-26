@@ -1,0 +1,386 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use droidlite_display::{
+    build_default_decoder_chain, build_scrcpy_launch_args, encode_control_message,
+    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_toolbar, map_pointer_to_guest,
+    parse_scrcpy_video_header, toolbar_button_event, validate_dropped_apk, ControlMessage,
+    DecoderChain, DisplayConfig, DisplayError, H264Decoder, ScrcpyStreamHandle, ToolbarButton,
+    TouchAction, VideoFrame, ViewerEvent,
+};
+
+struct FailingHardwareDecoder;
+
+impl H264Decoder for FailingHardwareDecoder {
+    fn name(&self) -> &'static str {
+        "hardware-vaapi"
+    }
+
+    fn decode(&mut self, _nal: &[u8]) -> Result<Option<VideoFrame>, DisplayError> {
+        Err(DisplayError::DecoderFailed("no hardware decoder".to_string()))
+    }
+}
+
+struct OkSoftwareDecoder;
+
+impl H264Decoder for OkSoftwareDecoder {
+    fn name(&self) -> &'static str {
+        "software-fallback"
+    }
+
+    fn decode(&mut self, _nal: &[u8]) -> Result<Option<VideoFrame>, DisplayError> {
+        Ok(Some(VideoFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+        }))
+    }
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("droidlite-display-{label}-{nanos}"));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn scrcpy_launch_args_bound_resolution_and_bitrate_for_cpu_safety() {
+    let cfg = DisplayConfig::default();
+    let args = build_scrcpy_launch_args(&cfg);
+    assert!(args.iter().any(|a| a.starts_with("video_bit_rate=")));
+    assert!(args.iter().any(|a| a == "max_size=1280"));
+    assert!(args.iter().any(|a| a == "max_fps=30"));
+    assert!(args.iter().any(|a| a == "tunnel_forward=true"));
+    assert!(args.iter().any(|a| a == "audio=false"));
+}
+
+#[test]
+fn parse_scrcpy_video_header_reads_codec_and_dimensions() {
+    let mut header = Vec::new();
+    header.extend_from_slice(&0x68323634u32.to_be_bytes());
+    header.extend_from_slice(&720u32.to_be_bytes());
+    header.extend_from_slice(&1280u32.to_be_bytes());
+    let parsed = parse_scrcpy_video_header(&header).unwrap();
+    assert_eq!(parsed.codec_id, 0x68323634);
+    assert_eq!(parsed.width, 720);
+    assert_eq!(parsed.height, 1280);
+
+    assert!(matches!(
+        parse_scrcpy_video_header(&[0; 8]),
+        Err(DisplayError::InvalidHeader(_))
+    ));
+}
+
+#[test]
+fn encode_control_message_encodes_all_variants() {
+    let touch = encode_control_message(&ControlMessage::Touch {
+        action: TouchAction::Down,
+        x: 100,
+        y: 200,
+        width: 720,
+        height: 1280,
+    });
+    assert_eq!(touch[0], 0);
+    assert_eq!(touch[1], 0);
+
+    let back = encode_control_message(&ControlMessage::Keycode {
+        keycode: 4,
+        down: true,
+    });
+    assert_eq!(back[0], 1);
+    assert_eq!(u32::from_be_bytes([back[2], back[3], back[4], back[5]]), 4);
+
+    let home = encode_control_message(&ControlMessage::Keycode {
+        keycode: 3,
+        down: true,
+    });
+    assert_eq!(u32::from_be_bytes([home[2], home[3], home[4], home[5]]), 3);
+
+    let recents = encode_control_message(&ControlMessage::Keycode {
+        keycode: 187,
+        down: true,
+    });
+    assert_eq!(u32::from_be_bytes([recents[2], recents[3], recents[4], recents[5]]), 187);
+
+    let scroll = encode_control_message(&ControlMessage::Scroll {
+        x: 50,
+        y: 60,
+        width: 720,
+        height: 1280,
+        dx: 0,
+        dy: -1,
+    });
+    assert_eq!(scroll[0], 2);
+
+    let text = "halo 世界";
+    let clip = encode_control_message(&ControlMessage::SetClipboard {
+        text: text.to_string(),
+        paste: true,
+    });
+    assert_eq!(clip[0], 3);
+    assert_eq!(clip[1], 1);
+    let len = u32::from_be_bytes([clip[2], clip[3], clip[4], clip[5]]) as usize;
+    assert_eq!(len, text.len());
+    assert_eq!(&clip[6..], text.as_bytes());
+
+    let rotate = encode_control_message(&ControlMessage::Rotate);
+    assert_eq!(rotate, vec![4]);
+}
+
+#[test]
+fn decoder_chain_falls_back_to_software_when_hardware_fails() {
+    let mut chain = DecoderChain::new(vec![
+        Box::new(FailingHardwareDecoder),
+        Box::new(OkSoftwareDecoder),
+    ])
+    .unwrap();
+    let frame = chain.decode(&[0, 0, 0, 1]).unwrap();
+    assert!(frame.is_some());
+    assert_eq!(chain.active_name(), "software-fallback");
+}
+
+#[test]
+fn validate_dropped_apk_accepts_apk_case_insensitive_and_rejects_non_apk_or_dir() {
+    let dir = unique_temp_dir("apk-drop");
+    assert!(validate_dropped_apk(Path::new("app.apk")).is_ok());
+    assert!(validate_dropped_apk(Path::new("App Spasi 日本語.APK")).is_ok());
+    assert!(matches!(
+        validate_dropped_apk(Path::new("notes.txt")),
+        Err(DisplayError::InvalidApk(_))
+    ));
+    assert!(matches!(
+        validate_dropped_apk(&dir),
+        Err(DisplayError::InvalidApk(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn map_pointer_to_guest_handles_letterbox_portrait_and_landscape() {
+    // Portrait guest (720x1280) inside wide window (800x648 -> video area 800x600)
+    assert_eq!(map_pointer_to_guest((10.0, 300.0), (800, 648), (720, 1280)), None);
+    assert_eq!(
+        map_pointer_to_guest((400.0, 300.0), (800, 648), (720, 1280)),
+        Some((360, 640))
+    );
+    // Landscape guest (1280x720) inside tall window (400x848 -> video area 400x800)
+    assert_eq!(map_pointer_to_guest((200.0, 10.0), (400, 848), (1280, 720)), None);
+    assert_eq!(
+        map_pointer_to_guest((200.0, 400.0), (400, 848), (1280, 720)),
+        Some((640, 360))
+    );
+}
+
+#[test]
+fn toolbar_hit_test_maps_back_home_recents_and_rotate() {
+    let win = (400, 800);
+    let y = 780.0;
+    assert_eq!(hit_test_toolbar((50.0, y), win), Some(ToolbarButton::Back));
+    assert_eq!(hit_test_toolbar((150.0, y), win), Some(ToolbarButton::Home));
+    assert_eq!(hit_test_toolbar((250.0, y), win), Some(ToolbarButton::Recents));
+    assert_eq!(hit_test_toolbar((350.0, y), win), Some(ToolbarButton::Rotate));
+    assert_eq!(hit_test_toolbar((200.0, 100.0), win), None);
+
+    assert_eq!(
+        toolbar_button_event(ToolbarButton::Back),
+        ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 4,
+            down: true
+        })
+    );
+    assert_eq!(
+        toolbar_button_event(ToolbarButton::Home),
+        ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 3,
+            down: true
+        })
+    );
+    assert_eq!(
+        toolbar_button_event(ToolbarButton::Recents),
+        ViewerEvent::Control(ControlMessage::Keycode {
+            keycode: 187,
+            down: true
+        })
+    );
+    assert_eq!(
+        toolbar_button_event(ToolbarButton::Rotate),
+        ViewerEvent::Control(ControlMessage::Rotate)
+    );
+}
+
+#[test]
+fn scrcpy_v2_control_encoder_matches_wire_format() {
+    let key = encode_scrcpy_v2_control(&ControlMessage::Keycode {
+        keycode: 4,
+        down: true,
+    });
+    assert_eq!(key.len(), 14);
+    assert_eq!(key[0], 0);
+    assert_eq!(key[1], 0);
+    assert_eq!(u32::from_be_bytes([key[2], key[3], key[4], key[5]]), 4);
+
+    let touch = encode_scrcpy_v2_control(&ControlMessage::Touch {
+        action: TouchAction::Down,
+        x: 100,
+        y: 200,
+        width: 720,
+        height: 1280,
+    });
+    assert_eq!(touch.len(), 32);
+    assert_eq!(touch[0], 2);
+    assert_eq!(touch[1], 0);
+
+    let scroll = encode_scrcpy_v2_control(&ControlMessage::Scroll {
+        x: 50,
+        y: 60,
+        width: 720,
+        height: 1280,
+        dx: 0,
+        dy: -2,
+    });
+    assert_eq!(scroll.len(), 21);
+    assert_eq!(scroll[0], 3);
+
+    let rotate = encode_scrcpy_v2_control(&ControlMessage::Rotate);
+    assert_eq!(rotate, vec![11]);
+}
+
+#[test]
+fn live_h264_scrcpy_stream_decodes_real_frame_and_receives_control_messages() {
+    let Some(ffmpeg) = find_ffmpeg_binary() else {
+        return;
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    // Synthesize a real H.264 Annex-B mint-green clip with ffmpeg.
+    let gen = Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#20c880:s=160x120:r=30:d=0.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "1",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(gen.status.success(), "ffmpeg encode failed");
+    assert!(!gen.stdout.is_empty(), "empty h264 bitstream");
+    let h264_bytes = gen.stdout;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (ctrl_tx, ctrl_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+
+    let server = thread::spawn(move || {
+        let (mut video, _) = listener.accept().unwrap();
+        let _ = video.set_nodelay(true);
+        // Dummy byte + 64-byte device name + 12-byte video header (h264, 160x120)
+        video.write_all(&[0u8]).unwrap();
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        video.write_all(&dev_name).unwrap();
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        video.write_all(&hdr).unwrap();
+        video.flush().unwrap();
+
+        let (mut ctrl, _) = listener.accept().unwrap();
+        let _ = ctrl.set_read_timeout(Some(Duration::from_secs(3)));
+
+        // Repeatedly emit packet so ffmpeg flushes decoded frames promptly.
+        for _ in 0..8 {
+            let mut pkt = [0u8; 12];
+            pkt[0..8].copy_from_slice(&0u64.to_be_bytes());
+            pkt[8..12].copy_from_slice(&(h264_bytes.len() as u32).to_be_bytes());
+            if video.write_all(&pkt).is_err() || video.write_all(&h264_bytes).is_err() {
+                break;
+            }
+            let _ = video.flush();
+            thread::sleep(Duration::from_millis(60));
+        }
+
+        // Read back Touch (32) + Scroll (21) + Rotate (1) = 54 bytes
+        let mut ctrl_buf = vec![0u8; 54];
+        if ctrl.read_exact(&mut ctrl_buf).is_ok() {
+            let _ = ctrl_tx.send(ctrl_buf);
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_frame = None;
+    while Instant::now() < deadline {
+        if let Some((_seq, frame)) = stream.take_if_newer(0) {
+            got_frame = Some(frame);
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    let frame = got_frame.expect("expected decoded H.264 video frame from scrcpy stream");
+    assert_eq!(frame.width, 160);
+    assert_eq!(frame.height, 120);
+    // Check center pixel is green-dominant (#20c880).
+    let center = ((60 * 160) + 80) * 4;
+    let r = frame.rgba[center];
+    let g = frame.rgba[center + 1];
+    let b = frame.rgba[center + 2];
+    assert!(g > r && g > b && g > 120, "unexpected center RGB ({r}, {g}, {b})");
+
+    stream
+        .send_control(&ControlMessage::Touch {
+            action: TouchAction::Down,
+            x: 80,
+            y: 60,
+            width: 160,
+            height: 120,
+        })
+        .unwrap();
+    stream
+        .send_control(&ControlMessage::Scroll {
+            x: 80,
+            y: 60,
+            width: 160,
+            height: 120,
+            dx: 0,
+            dy: -1,
+        })
+        .unwrap();
+    stream.send_control(&ControlMessage::Rotate).unwrap();
+
+    let received = ctrl_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(received[0], 2); // touch
+    assert_eq!(received[32], 3); // scroll
+    assert_eq!(received[53], 11); // rotate
+
+    stream.stop();
+    let _ = server.join();
+}

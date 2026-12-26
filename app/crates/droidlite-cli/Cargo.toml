@@ -1,0 +1,13 @@
+[package]
+name = "droidlite-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+droidlite-core = { path = "../droidlite-core" }
+droidlite-vmm = { path = "../droidlite-vmm" }
+droidlite-adb = { path = "../droidlite-adb" }
+droidlite-display = { path = "../droidlite-display" }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+toml = { workspace = true }

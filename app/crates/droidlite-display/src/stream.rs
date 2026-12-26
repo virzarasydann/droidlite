@@ -144,6 +144,36 @@ impl ScrcpyStreamHandle {
             .unwrap_or(StreamState::Standby)
     }
 
+    pub fn has_video_frames(&self) -> bool {
+        self.frame_seq.load(Ordering::Acquire) > 0
+    }
+
+    pub fn push_external_frame(&self, frame: VideoFrame, source: &str) {
+        let fw = frame.width;
+        let fh = frame.height;
+        if let Ok(mut slot) = self.latest_frame.lock() {
+            *slot = Some(frame);
+        }
+        self.frame_seq.fetch_add(1, Ordering::Release);
+        if let Ok(mut st) = self.state.lock() {
+            let prev_fps = match *st {
+                StreamState::Live { fps, .. } => fps,
+                _ => 0.0,
+            };
+            *st = StreamState::Live {
+                device_name: source.to_string(),
+                width: fw,
+                height: fh,
+                fps: prev_fps.max(1.0),
+                decoder: source.to_string(),
+            };
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
         if let Ok(mut guard) = self.control_tx.lock() {
@@ -175,9 +205,18 @@ fn run_stream_session(
     control_tx: &Arc<Mutex<Option<TcpStream>>>,
 ) -> Result<(), String> {
     let addr = ("127.0.0.1", port);
+    // scrcpy-server v2.7 accepts BOTH video and control sockets BEFORE sending dummy byte,
+    // 64-byte device name, and 12-byte video header. Connecting control immediately prevents deadlock.
     let mut video = TcpStream::connect(addr).map_err(|e| format!("video connect failed: {e}"))?;
     let _ = video.set_nodelay(true);
-    let _ = video.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = video.set_read_timeout(Some(Duration::from_millis(1500)));
+
+    let ctrl_stream =
+        TcpStream::connect(addr).map_err(|e| format!("control connect failed: {e}"))?;
+    let _ = ctrl_stream.set_nodelay(true);
+    if let Ok(mut guard) = control_tx.lock() {
+        *guard = Some(ctrl_stream);
+    }
 
     // scrcpy tunnel_forward sends one dummy byte before device metadata.
     let mut dummy = [0u8; 1];
@@ -192,13 +231,6 @@ fn run_stream_session(
     let mut header_buf = [0u8; 12];
     read_exact_loop(&mut video, &mut header_buf, running).map_err(|e| format!("video header: {e}"))?;
     let header = parse_scrcpy_video_header(&header_buf).map_err(|e| e.to_string())?;
-
-    if let Ok(ctrl_stream) = TcpStream::connect(addr) {
-        let _ = ctrl_stream.set_nodelay(true);
-        if let Ok(mut guard) = control_tx.lock() {
-            *guard = Some(ctrl_stream);
-        }
-    }
 
     let mut decoder = decoder_factory(header.width, header.height);
     if let Ok(mut st) = state.lock() {
@@ -303,4 +335,34 @@ fn read_exact_loop(
         }
     }
     Ok(())
+}
+
+/// Parses Android's raw `adb exec-out screencap` binary output (12-byte legacy or 16-byte Android 10+ header).
+pub fn parse_raw_screencap(bytes: &[u8]) -> Option<VideoFrame> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let width = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
+    let height = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    let format = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    // Pixel format 1 = RGBA_8888 (standard Android screencap output).
+    if format != 1 || width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return None;
+    }
+    let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let header_len = if bytes.len() == 16 + expected {
+        16
+    } else if bytes.len() == 12 + expected {
+        12
+    } else if bytes.len() > 16 + expected {
+        16
+    } else {
+        return None;
+    };
+    let rgba = bytes[header_len..header_len + expected].to_vec();
+    Some(VideoFrame {
+        width,
+        height,
+        rgba,
+    })
 }

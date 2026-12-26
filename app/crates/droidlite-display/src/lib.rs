@@ -18,7 +18,7 @@ pub use scrcpy::{
     build_scrcpy_launch_args, find_scrcpy_server_jar, parse_scrcpy_video_header,
     start_scrcpy_session, DisplayConfig, ScrcpyServerProcess, ScrcpySession, VideoStreamHeader,
 };
-pub use stream::{DecoderFactory, ScrcpyStreamHandle, StreamState};
+pub use stream::{parse_raw_screencap, DecoderFactory, ScrcpyStreamHandle, StreamState};
 pub use viewer::{
     enable_accel_button_rect, hit_test_action_button, hit_test_enable_accel_button,
     hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest, run_viewer,

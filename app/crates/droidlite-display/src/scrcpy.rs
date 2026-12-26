@@ -70,7 +70,6 @@ pub fn build_scrcpy_launch_args(cfg: &DisplayConfig) -> Vec<String> {
         "send_device_meta=true".to_string(),
         "send_codec_meta=true".to_string(),
         "send_frame_meta=true".to_string(),
-        "video_codec_options=i-frame-interval=1,low-latency=1".to_string(),
         format!("max_size={}", cfg.max_size),
         format!("video_bit_rate={}", cfg.bit_rate),
         format!("max_fps={}", cfg.max_fps),
@@ -112,17 +111,51 @@ pub struct ScrcpyServerProcess {
 
 impl ScrcpyServerProcess {
     pub fn spawn(adb_bin: &Path, serial: &str, launch_args: &[String]) -> Result<Self, DisplayError> {
+        Self::spawn_with_logs(adb_bin, serial, launch_args, |_| {})
+    }
+
+    pub fn spawn_with_logs(
+        adb_bin: &Path,
+        serial: &str,
+        launch_args: &[String],
+        on_log: impl Fn(String) + Send + Sync + 'static,
+    ) -> Result<Self, DisplayError> {
+        use std::io::{BufRead, BufReader};
         let mut cmd = Command::new(adb_bin);
         cmd.arg("-s")
             .arg(serial)
             .arg("shell")
             .args(launch_args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
             .spawn()
             .map_err(|e| DisplayError::Io(format!("Failed to launch scrcpy-server via adb: {e}")))?;
+
+        let cb = std::sync::Arc::new(on_log);
+        if let Some(stdout) = child.stdout.take() {
+            let cb_out = std::sync::Arc::clone(&cb);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        cb_out(format!("[STREAM] {trimmed}"));
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let cb_err = std::sync::Arc::clone(&cb);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        cb_err(format!("[STREAM] {trimmed}"));
+                    }
+                }
+            });
+        }
         Ok(Self { child: Some(child) })
     }
 

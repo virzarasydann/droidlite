@@ -265,6 +265,7 @@ pub struct ViewerOptions {
     pub screenshot_frames: u64,
     pub status: ViewerStatusInfo,
     pub stream: Option<Arc<ScrcpyStreamHandle>>,
+    pub stream_slot: Option<Arc<Mutex<Option<Arc<ScrcpyStreamHandle>>>>>,
     pub live_status: Option<Arc<Mutex<ViewerStatusInfo>>>,
     pub update_notification: Option<Arc<Mutex<UpdateNotification>>>,
 }
@@ -276,6 +277,7 @@ impl Default for ViewerOptions {
             screenshot_frames: 120,
             status: ViewerStatusInfo::default(),
             stream: None,
+            stream_slot: None,
             live_status: None,
             update_notification: None,
         }
@@ -466,7 +468,8 @@ pub fn run_viewer_with_options(
     let mut status = options.status.clone();
     let live_status_opt = options.live_status.clone();
     let update_note_opt = options.update_notification.clone();
-    let stream_opt = options.stream.clone();
+    let stream_slot_opt = options.stream_slot.clone();
+    let mut stream_opt = options.stream.clone();
 
     let dispatch_control = |msg: ControlMessage, stream_ref: &Option<Arc<ScrcpyStreamHandle>>| {
         if let Some(stream) = stream_ref {
@@ -734,6 +737,15 @@ pub fn run_viewer_with_options(
                 if let Some(ref live_arc) = live_status_opt {
                     if let Ok(guard) = live_arc.lock() {
                         status = guard.clone();
+                    }
+                }
+                if stream_opt.is_none() {
+                    if let Some(ref slot) = stream_slot_opt {
+                        if let Ok(guard) = slot.lock() {
+                            if let Some(ref handle) = *guard {
+                                stream_opt = Some(Arc::clone(handle));
+                            }
+                        }
                     }
                 }
                 let update_note = update_note_opt

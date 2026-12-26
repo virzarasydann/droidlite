@@ -29,9 +29,10 @@ use droidlite_core::{
 };
 use droidlite_display::{
     build_default_decoder_chain, find_ffmpeg_binary, find_scrcpy_server_jar,
-    run_viewer_with_options, start_scrcpy_session, DecoderChain, DisplayConfig,
-    ScrcpyServerProcess, ScrcpyStreamHandle, SetupPhase, SoftwareFallbackDecoder,
-    UpdateNotification, ViewerEvent, ViewerOptions, ViewerStatusInfo,
+    parse_raw_screencap, run_viewer_with_options, start_scrcpy_session, ControlMessage,
+    DecoderChain, DisplayConfig, ScrcpyServerProcess, ScrcpyStreamHandle, SetupPhase,
+    SoftwareFallbackDecoder, TouchAction, UpdateNotification, ViewerEvent, ViewerOptions,
+    ViewerStatusInfo,
 };
 use droidlite_vmm::QemuHeadlessBackend;
 
@@ -307,7 +308,10 @@ pub fn run_from_env() -> i32 {
             let sdk_emu_holder: Arc<Mutex<Option<SdkEmulatorProcess>>> =
                 Arc::new(Mutex::new(None));
             let setup_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let mut active_stream: Option<Arc<ScrcpyStreamHandle>> = None;
+            let active_stream: Option<Arc<ScrcpyStreamHandle>> = None;
+            let stream_slot: Arc<Mutex<Option<Arc<ScrcpyStreamHandle>>>> =
+                Arc::new(Mutex::new(None));
+            let active_serial_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let _scrcpy_proc_holder: Arc<Mutex<Option<ScrcpyServerProcess>>> =
                 Arc::new(Mutex::new(None));
 
@@ -346,19 +350,14 @@ pub fn run_from_env() -> i32 {
                 }
 
                 // 2) Auto-connect shared Android SDK ADB server (and auto-boot VM if ready) so
-                // `flutter devices` detects 127.0.0.1:<port> automatically on Windows & Linux.
+                // `flutter devices` detects it automatically AND live video attaches dynamically.
                 let paths_bg = paths.clone();
                 let cfg_bg = cfg.clone();
                 let status_bg = Arc::clone(&live_status);
                 let app_bg = Arc::clone(&auto_app);
                 let scrcpy_bg = Arc::clone(&_scrcpy_proc_holder);
-                let has_stream_jar = find_scrcpy_server_jar(&paths.data_root).is_some();
-                if has_stream_jar {
-                    active_stream = Some(Arc::new(ScrcpyStreamHandle::connect(
-                        cfg.stream_port,
-                        Box::new(|w, h| build_default_decoder_chain(w, h)),
-                    )));
-                }
+                let slot_bg = Arc::clone(&stream_slot);
+                let serial_bg = Arc::clone(&active_serial_slot);
                 let busy_bg = Arc::clone(&setup_busy);
                 let emu_bg = Arc::clone(&sdk_emu_holder);
                 std::thread::spawn(move || {
@@ -369,6 +368,8 @@ pub fn run_from_env() -> i32 {
                         app_bg,
                         emu_bg,
                         scrcpy_bg,
+                        slot_bg,
+                        serial_bg,
                         busy_bg,
                         false,
                     );
@@ -392,6 +393,11 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: active_stream,
+                stream_slot: if interactive {
+                    Some(Arc::clone(&stream_slot))
+                } else {
+                    None
+                },
                 live_status: if interactive { Some(Arc::clone(&live_status)) } else { None },
                 update_notification: if interactive {
                     Some(Arc::clone(&update_notification))
@@ -410,6 +416,10 @@ pub fn run_from_env() -> i32 {
             let app_setup = Arc::clone(&auto_app);
             let emu_setup = Arc::clone(&sdk_emu_holder);
             let scrcpy_setup = Arc::clone(&_scrcpy_proc_holder);
+            let slot_setup = Arc::clone(&stream_slot);
+            let serial_setup = Arc::clone(&active_serial_slot);
+            let serial_ctrl = Arc::clone(&active_serial_slot);
+            let slot_ctrl = Arc::clone(&stream_slot);
             let busy_setup = Arc::clone(&setup_busy);
             let viewer_res = run_viewer_with_options(
                 display_cfg,
@@ -418,8 +428,54 @@ pub fn run_from_env() -> i32 {
                 Box::new(move |ev: ViewerEvent| match ev {
                     ViewerEvent::DropApk(ref path) => {
                         if let Ok(adb_bin) = find_adb_binary(None) {
+                            let target = serial_ctrl
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone())
+                                .unwrap_or_else(|| serial_drop.clone());
                             let client = AdbClient::new(adb_bin, OsCommandRunner);
-                            let _ = client.install_apk(&serial_drop, Path::new(path));
+                            let _ = client.install_apk(&target, Path::new(path));
+                        }
+                    }
+                    ViewerEvent::Control(ref msg) => {
+                        // Fallback input injection via `adb shell input` when scrcpy control isn't live yet.
+                        let scrcpy_live = slot_ctrl
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|h| h.send_control(msg).is_ok()))
+                            .unwrap_or(false);
+                        if !scrcpy_live {
+                            if let Some(target) = serial_ctrl.lock().ok().and_then(|g| g.clone()) {
+                                let maybe_args = match msg {
+                                    ControlMessage::Touch {
+                                        action: TouchAction::Down,
+                                        x,
+                                        y,
+                                        ..
+                                    } => Some(vec![
+                                        "input".to_string(),
+                                        "tap".to_string(),
+                                        x.to_string(),
+                                        y.to_string(),
+                                    ]),
+                                    ControlMessage::Keycode {
+                                        keycode,
+                                        down: true,
+                                    } => Some(vec![
+                                        "input".to_string(),
+                                        "keyevent".to_string(),
+                                        keycode.to_string(),
+                                    ]),
+                                    _ => None,
+                                };
+                                if let (Some(args), Ok(adb_bin)) = (maybe_args, find_adb_binary(None)) {
+                                    std::thread::spawn(move || {
+                                        let mut cmd = std::process::Command::new(adb_bin);
+                                        cmd.arg("-s").arg(target).arg("shell").args(args);
+                                        let _ = cmd.output();
+                                    });
+                                }
+                            }
                         }
                     }
                     ViewerEvent::RunSetupOrStart => {
@@ -429,9 +485,11 @@ pub fn run_from_env() -> i32 {
                         let ap = Arc::clone(&app_setup);
                         let em = Arc::clone(&emu_setup);
                         let sc = Arc::clone(&scrcpy_setup);
+                        let sl = Arc::clone(&slot_setup);
+                        let sr = Arc::clone(&serial_setup);
                         let bs = Arc::clone(&busy_setup);
                         std::thread::spawn(move || {
-                            try_connect_or_boot_vm(p, c, st, ap, em, sc, bs, true);
+                            try_connect_or_boot_vm(p, c, st, ap, em, sc, sl, sr, bs, true);
                         });
                     }
                     ViewerEvent::EnableAccelOnly => {
@@ -595,6 +653,7 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: stream_handle,
+                stream_slot: None,
                 live_status: None,
                 update_notification: None,
             };
@@ -693,6 +752,7 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: stream_handle,
+                stream_slot: None,
                 live_status: None,
                 update_notification: None,
             };
@@ -996,6 +1056,8 @@ fn try_connect_or_boot_vm(
     app_arc: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>>,
     sdk_emu_arc: Arc<Mutex<Option<SdkEmulatorProcess>>>,
     scrcpy_arc: Arc<Mutex<Option<ScrcpyServerProcess>>>,
+    stream_slot_arc: Arc<Mutex<Option<Arc<ScrcpyStreamHandle>>>>,
+    active_serial_arc: Arc<Mutex<Option<String>>>,
     busy_flag: Arc<std::sync::atomic::AtomicBool>,
     run_setup_first: bool,
 ) {
@@ -1266,6 +1328,9 @@ fn try_connect_or_boot_vm(
     }
 
     if let Some(live_serial) = connected_serial {
+        if let Ok(mut s) = active_serial_arc.lock() {
+            *s = Some(live_serial.clone());
+        }
         if let Ok(mut st) = status_arc.lock() {
             st.vm_running = true;
             st.adb_ready = true;
@@ -1275,21 +1340,92 @@ fn try_connect_or_boot_vm(
             st.setup_hint = format!("flutter run -d {live_serial}");
             st.setup_phase = SetupPhase::CompletedReady;
             st.push_log(format!("[DONE] CONNECTED: {live_serial}"));
-            st.push_log("[OK] RUN: flutter devices");
+            st.push_log("[STREAM] ATTACHING LIVE DISPLAY...");
         }
+
+        // Launch scrcpy-server v2.7 (deadlock-free control handshake) dynamically into stream_slot.
+        let stream_handle = Arc::new(ScrcpyStreamHandle::connect(
+            cfg.stream_port,
+            Box::new(|w, h| build_default_decoder_chain(w, h)),
+        ));
+        if let Ok(mut slot) = stream_slot_arc.lock() {
+            *slot = Some(Arc::clone(&stream_handle));
+        }
+
         if let Some(jar_path) = find_scrcpy_server_jar(&paths.data_root) {
             let display_cfg =
                 DisplayConfig::for_flutter_smooth(live_serial.clone(), cfg.stream_port, jar_path);
-            if let Ok(session) = start_scrcpy_session(&adb, &display_cfg) {
-                if let Ok(proc_h) =
-                    ScrcpyServerProcess::spawn(&adb_bin, &live_serial, &session.launch_args)
-                {
-                    if let Ok(mut slot) = scrcpy_arc.lock() {
-                        *slot = Some(proc_h);
+            match start_scrcpy_session(&adb, &display_cfg) {
+                Ok(session) => {
+                    let log_arc = Arc::clone(&status_arc);
+                    match ScrcpyServerProcess::spawn_with_logs(
+                        &adb_bin,
+                        &live_serial,
+                        &session.launch_args,
+                        move |line| {
+                            if let Ok(mut st) = log_arc.lock() {
+                                st.push_log(line);
+                            }
+                        },
+                    ) {
+                        Ok(proc_h) => {
+                            if let Ok(mut slot) = scrcpy_arc.lock() {
+                                *slot = Some(proc_h);
+                            }
+                            if let Ok(mut st) = status_arc.lock() {
+                                st.push_log("[OK] SCRCPY-SERVER STARTED");
+                            }
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = status_arc.lock() {
+                                st.push_log(format!("[WARN] SCRCPY LAUNCH: {e}"));
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.push_log(format!("[WARN] SCRCPY SETUP: {e}"));
                     }
                 }
             }
+        } else if let Ok(mut st) = status_arc.lock() {
+            st.push_log("[WARN] SCRCPY JAR MISSING - USING FALLBACK");
         }
+
+        // Automatic live ADB screencap fallback: guarantees the Flutter app screen ALWAYS shows
+        // even if scrcpy-server H.264 fails or takes time on an emulator GPU/encoder.
+        let adb_cap = adb_bin.clone();
+        let serial_cap = live_serial.clone();
+        let stream_cap = Arc::clone(&stream_handle);
+        let status_cap = Arc::clone(&status_arc);
+        std::thread::spawn(move || {
+            let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+            while std::time::Instant::now() < wait_deadline {
+                if !stream_cap.is_running() || stream_cap.has_video_frames() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            if !stream_cap.is_running() || stream_cap.has_video_frames() {
+                return;
+            }
+            if let Ok(mut st) = status_cap.lock() {
+                st.push_log("[STREAM] LIVE ADB SCREENCAP FALLBACK ON");
+            }
+            while stream_cap.is_running() {
+                let mut cmd = std::process::Command::new(&adb_cap);
+                cmd.args(["-s", &serial_cap, "exec-out", "screencap"]);
+                if let Ok(out) = cmd.output() {
+                    if out.status.success() {
+                        if let Some(frame) = parse_raw_screencap(&out.stdout) {
+                            stream_cap.push_external_frame(frame, "adb-live");
+                        }
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+        });
     }
 }
 

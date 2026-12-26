@@ -6,10 +6,11 @@ use droidlite_display::{
     build_default_decoder_chain, build_scrcpy_launch_args, enable_accel_button_rect,
     encode_control_message, encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button,
     hit_test_enable_accel_button, hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest,
-    parse_scrcpy_video_header, render::render_ui_frame, render::Canvas, toolbar_button_event,
-    validate_dropped_apk, viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig,
-    DisplayError, H264Decoder, ScrcpyStreamHandle, SetupPhase, StreamState, ToolbarButton,
-    TouchAction, UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
+    parse_raw_screencap, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
+    toolbar_button_event, validate_dropped_apk, viewer::action_button_rect, ControlMessage,
+    DecoderChain, DisplayConfig, DisplayError, H264Decoder, ScrcpyStreamHandle, SetupPhase,
+    StreamState, ToolbarButton, TouchAction, UpdateBannerAction, UpdateNotification, VideoFrame,
+    ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -528,4 +529,107 @@ fn enable_accel_button_hit_test_detects_card1_button() {
     assert_eq!(hit_test_enable_accel_button((cx, cy), win, guest, true), Some(true));
     assert_eq!(hit_test_enable_accel_button((cx, cy), win, guest, false), None);
     assert_eq!(hit_test_enable_accel_button((10.0, 10.0), win, guest, true), None);
+}
+
+#[test]
+fn scrcpy_stream_does_not_deadlock_when_server_accepts_control_before_sending_metadata() {
+    let Some(ffmpeg) = find_ffmpeg_binary() else {
+        return;
+    };
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let gen = Command::new(&ffmpeg)
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#38bdf8:s=160x120:r=30:d=0.4",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-g",
+            "1",
+            "-f",
+            "h264",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(gen.status.success());
+    let h264_bytes = gen.stdout;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        // Real scrcpy-server v2.7 order: accept video, THEN accept control, THEN write metadata!
+        let (mut video, _) = listener.accept().unwrap();
+        let (_ctrl, _) = listener.accept().unwrap();
+        video.write_all(&[0u8]).unwrap();
+        let mut dev_name = [0u8; 64];
+        dev_name[..9].copy_from_slice(b"DroidLite");
+        video.write_all(&dev_name).unwrap();
+        let mut hdr = [0u8; 12];
+        hdr[0..4].copy_from_slice(&0x68323634u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(&160u32.to_be_bytes());
+        hdr[8..12].copy_from_slice(&120u32.to_be_bytes());
+        video.write_all(&hdr).unwrap();
+        for _ in 0..6 {
+            let mut pkt = [0u8; 12];
+            pkt[8..12].copy_from_slice(&(h264_bytes.len() as u32).to_be_bytes());
+            if video.write_all(&pkt).is_err() || video.write_all(&h264_bytes).is_err() {
+                break;
+            }
+            let _ = video.flush();
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let stream = ScrcpyStreamHandle::connect(
+        port,
+        Box::new(|w, h| build_default_decoder_chain(w, h)),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got = false;
+    while Instant::now() < deadline {
+        if stream.has_video_frames() {
+            got = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(got, "stream deadlocked waiting for metadata before control accept");
+    stream.stop();
+    let _ = server.join();
+}
+
+#[test]
+fn parse_raw_screencap_parses_12_and_16_byte_android_headers() {
+    let mut legacy = Vec::new();
+    legacy.extend_from_slice(&2u32.to_le_bytes());
+    legacy.extend_from_slice(&2u32.to_le_bytes());
+    legacy.extend_from_slice(&1u32.to_le_bytes());
+    legacy.extend_from_slice(&[10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255, 10, 20, 30, 255]);
+    let f1 = parse_raw_screencap(&legacy).unwrap();
+    assert_eq!((f1.width, f1.height), (2, 2));
+    assert_eq!(&f1.rgba[0..4], &[10, 20, 30, 255]);
+
+    let mut modern = Vec::new();
+    modern.extend_from_slice(&2u32.to_le_bytes());
+    modern.extend_from_slice(&2u32.to_le_bytes());
+    modern.extend_from_slice(&1u32.to_le_bytes());
+    modern.extend_from_slice(&0u32.to_le_bytes()); // Android 10+ colorspace field
+    modern.extend_from_slice(&[40, 200, 120, 255, 40, 200, 120, 255, 40, 200, 120, 255, 40, 200, 120, 255]);
+    let f2 = parse_raw_screencap(&modern).unwrap();
+    assert_eq!((f2.width, f2.height), (2, 2));
+    assert_eq!(&f2.rgba[0..4], &[40, 200, 120, 255]);
 }

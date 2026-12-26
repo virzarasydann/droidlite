@@ -98,6 +98,8 @@ impl FfmpegPipeDecoder {
             cmd.args(["-hwaccel", "auto"]);
         }
         cmd.args([
+            "-threads",
+            "2",
             "-fflags",
             "nobuffer",
             "-flags",
@@ -226,12 +228,7 @@ impl Drop for FfmpegPipeDecoder {
 pub fn build_default_decoder_chain(width: u32, height: u32) -> DecoderChain {
     let mut decoders: Vec<Box<dyn H264Decoder>> = Vec::new();
     if let Some(ffmpeg) = find_ffmpeg_binary() {
-        decoders.push(Box::new(FfmpegPipeDecoder::new(
-            ffmpeg.clone(),
-            width,
-            height,
-            true,
-        )));
+        // Software-first avoids Windows D3D11VA/Linux VAAPI hwaccel surface-download stalls.
         decoders.push(Box::new(FfmpegPipeDecoder::new(
             ffmpeg, width, height, false,
         )));

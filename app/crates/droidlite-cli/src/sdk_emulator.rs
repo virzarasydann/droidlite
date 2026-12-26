@@ -195,7 +195,6 @@ pub fn build_sdk_emulator_args(spec: &SdkAvdSpec) -> Vec<String> {
         "-no-audio".to_string(),
         "-no-snapshot-load".to_string(),
         "-no-snapshot-save".to_string(),
-        "-no-metrics".to_string(),
         "-camera-back".to_string(),
         "none".to_string(),
         "-camera-front".to_string(),
@@ -271,6 +270,14 @@ impl SdkEmulatorProcess {
 
     pub fn serial(&self) -> String {
         format!("emulator-{}", self.console_port)
+    }
+
+    pub fn try_exit_code(&mut self) -> Option<i32> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+            _ => None,
+        }
     }
 
     pub fn stop(&mut self) {

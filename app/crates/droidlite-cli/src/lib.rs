@@ -1296,11 +1296,23 @@ fn try_connect_or_boot_vm(
                         *slot = Some(emu);
                     }
                     push_phase_log(&status_arc, &format!("[WAIT] BOOTING {emu_serial}..."));
-                    match droidlite_adb::wait_for_boot_completed(
+                    match droidlite_adb::wait_for_boot_completed_while(
                         &adb,
                         &emu_serial,
                         std::time::Duration::from_secs(90),
                         std::time::Duration::from_secs(1),
+                        || {
+                            if let Ok(mut slot) = sdk_emu_arc.lock() {
+                                if let Some(emu) = slot.as_mut() {
+                                    if let Some(code) = emu.try_exit_code() {
+                                        return Err(format!(
+                                            "SDK emulator exited early with code {code}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(())
+                        },
                     ) {
                         Ok(()) => {
                             push_phase_log(&status_arc, "[WAIT] SETTLING SYSTEM UI...");
@@ -1318,8 +1330,15 @@ fn try_connect_or_boot_vm(
                         }
                         Err(e) => {
                             if let Ok(mut st) = status_arc.lock() {
-                                let next_step = format_sdk_boot_failure_hint(true);
-                                st.push_log(format!("[ERR] BOOT TIMEOUT: {e}"));
+                                let is_timeout =
+                                    matches!(e, droidlite_adb::AdbError::BootTimeout { .. });
+                                let next_step = format_sdk_boot_failure_hint(is_timeout);
+                                let tag = if is_timeout {
+                                    "BOOT TIMEOUT"
+                                } else {
+                                    "EMULATOR EXITED"
+                                };
+                                st.push_log(format!("[ERR] {tag}: {e}"));
                                 st.push_log(format!("[NEXT] {next_step}"));
                                 st.setup_phase = SetupPhase::ActionRequired {
                                     next_step: next_step.to_string(),

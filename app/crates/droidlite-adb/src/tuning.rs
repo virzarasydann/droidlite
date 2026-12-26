@@ -26,8 +26,19 @@ pub fn wait_for_boot_completed<R: CommandRunner>(
     timeout: Duration,
     poll_interval: Duration,
 ) -> Result<(), AdbError> {
+    wait_for_boot_completed_while(adb, serial, timeout, poll_interval, || Ok(()))
+}
+
+pub fn wait_for_boot_completed_while<R: CommandRunner>(
+    adb: &AdbClient<R>,
+    serial: &str,
+    timeout: Duration,
+    poll_interval: Duration,
+    mut check_alive: impl FnMut() -> Result<(), String>,
+) -> Result<(), AdbError> {
     let start = Instant::now();
     loop {
+        check_alive().map_err(AdbError::CommandFailed)?;
         if let Ok(out) = adb.shell(serial, &["getprop", "sys.boot_completed"]) {
             if out.trim() == "1" {
                 return Ok(());

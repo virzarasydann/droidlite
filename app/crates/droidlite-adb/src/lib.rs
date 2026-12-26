@@ -10,7 +10,7 @@ pub use flutter::{
 };
 pub use tuning::{
     apply_flutter_performance_tuning, apply_runtime_tuning, wait_for_boot_completed,
-    wait_for_system_ui_ready, RuntimeTuningOptions,
+    wait_for_boot_completed_while, wait_for_system_ui_ready, RuntimeTuningOptions,
 };
 
 use std::ffi::OsString;

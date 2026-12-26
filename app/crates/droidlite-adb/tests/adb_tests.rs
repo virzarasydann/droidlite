@@ -9,7 +9,8 @@ use droidlite_adb::{
     apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_emulator_run_args,
     build_flutter_run_args, cleanup_stale_adb_endpoints, find_adb_binary_in,
     find_adb_binary_with_sdk, find_flutter_binary_in, setup_flutter_port_reverses,
-    wait_for_boot_completed, wait_for_flutter_device, wait_for_system_ui_ready, AdbClient,
+    wait_for_boot_completed, wait_for_boot_completed_while, wait_for_flutter_device,
+    wait_for_system_ui_ready, AdbClient,
     AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
 };
 
@@ -210,6 +211,26 @@ fn wait_for_boot_completed_polls_and_times_out() {
     )
     .unwrap_err();
     assert!(matches!(err, AdbError::BootTimeout { .. }));
+}
+
+#[test]
+fn wait_for_boot_completed_while_aborts_immediately_when_process_exits() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let started = std::time::Instant::now();
+    let err = wait_for_boot_completed_while(
+        &client,
+        "emulator-5554",
+        Duration::from_secs(30),
+        Duration::from_millis(5),
+        || Err("SDK emulator exited early with code 1".to_string()),
+    )
+    .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(matches!(err, AdbError::CommandFailed(ref msg) if msg.contains("exited early with code 1")));
 }
 
 #[test]

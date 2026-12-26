@@ -536,7 +536,7 @@ fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
     assert!(args.contains(&"-no-boot-anim".to_string()));
     assert!(args.contains(&"-no-snapshot-load".to_string()));
     assert!(args.contains(&"-no-snapshot-save".to_string()));
-    assert!(args.contains(&"-no-metrics".to_string()));
+    assert!(!args.contains(&"-no-metrics".to_string()));
     assert!(args.contains(&"-port".to_string()));
     assert!(args.windows(2).any(|w| w == ["-gpu", "host"]));
     assert!(args.windows(2).any(|w| w == ["-feature", "-Vulkan"]));

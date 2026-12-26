@@ -7,9 +7,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{
     apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_run_args,
-    cleanup_stale_adb_endpoints, find_adb_binary_in, find_flutter_binary_in,
-    setup_flutter_port_reverses, wait_for_boot_completed, wait_for_flutter_device, AdbClient,
-    AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
+    cleanup_stale_adb_endpoints, find_adb_binary_in, find_adb_binary_with_sdk,
+    find_flutter_binary_in, setup_flutter_port_reverses, wait_for_boot_completed,
+    wait_for_flutter_device, AdbClient, AdbDeviceState, AdbError, CommandOutput, CommandRunner,
+    RuntimeTuningOptions,
 };
 
 struct MockCommandRunner {
@@ -386,4 +387,47 @@ fn apply_flutter_performance_tuning_includes_stay_on_and_skiagl() {
     assert!(joined
         .iter()
         .any(|c| c.contains("setprop debug.hwui.renderer skiagl")));
+}
+
+#[test]
+fn find_adb_binary_with_sdk_prefers_android_sdk_platform_tools() {
+    let dir = unique_temp_dir("sdk-adb");
+    let sdk = dir.join("Android").join("Sdk");
+    let pt = sdk.join("platform-tools");
+    fs::create_dir_all(&pt).unwrap();
+    let name = if cfg!(target_os = "windows") {
+        "adb.exe"
+    } else {
+        "adb"
+    };
+    let sdk_adb = pt.join(name);
+    fs::write(&sdk_adb, b"").unwrap();
+
+    let path_dir = dir.join("path_bin");
+    fs::create_dir_all(&path_dir).unwrap();
+    fs::write(path_dir.join(name), b"").unwrap();
+    let joined = std::env::join_paths([&path_dir]).unwrap();
+
+    let found = find_adb_binary_with_sdk(Some(&joined), Some(&sdk), None, None, None, None).unwrap();
+    assert_eq!(found, sdk_adb);
+
+    let from_local = find_adb_binary_with_sdk(Some(&joined), None, None, Some(&dir), None, None).unwrap();
+    assert_eq!(from_local, sdk_adb);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_with_retry_succeeds_after_initial_disconnected_attempt() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok(""), // start-server
+        MockCommandRunner::ok("cannot connect"),
+        MockCommandRunner::ok("List of devices attached\n"),
+        MockCommandRunner::ok("connected to 127.0.0.1:5555"),
+        MockCommandRunner::ok("List of devices attached\n127.0.0.1:5555\tdevice\n"),
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let state = client
+        .connect_with_retry(5555, 3, Duration::from_millis(5))
+        .unwrap();
+    assert_eq!(state, AdbDeviceState::Device);
 }

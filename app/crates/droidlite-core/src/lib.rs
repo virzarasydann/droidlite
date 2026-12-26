@@ -4,6 +4,7 @@ pub mod lock;
 pub mod paths;
 pub mod preflight;
 pub mod snapshot;
+pub mod updater;
 
 pub use config::{DisplaySpec, GpuMode, InstanceConfig};
 pub use image::{
@@ -16,6 +17,11 @@ pub use lock::{
 pub use paths::{AppPaths, TargetOs};
 pub use preflight::{run_preflight, AccelKind, HostProbe, PreflightReport, SystemHostProbe};
 pub use snapshot::{evaluate_snapshot_compatibility, SnapshotDecision, SnapshotMeta};
+pub use updater::{
+    apply_binary_update, check_for_update, cleanup_old_binary_backup, download_and_apply_update,
+    is_newer_version, select_asset_for_platform, GitHubRelease, OsCurlHttpClient, ReleaseAsset,
+    SemVer, UpdateCheckResult, UpdateConfig, UpdateHttpClient, UpdateInfo, DEFAULT_UPDATE_REPO,
+};
 
 use thiserror::Error;
 

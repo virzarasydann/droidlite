@@ -4,10 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use droidlite_display::{
     build_default_decoder_chain, build_scrcpy_launch_args, encode_control_message,
-    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_toolbar, map_pointer_to_guest,
-    parse_scrcpy_video_header, toolbar_button_event, validate_dropped_apk, ControlMessage,
-    DecoderChain, DisplayConfig, DisplayError, H264Decoder, ScrcpyStreamHandle, ToolbarButton,
-    TouchAction, VideoFrame, ViewerEvent,
+    encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_toolbar, hit_test_update_banner,
+    map_pointer_to_guest, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
+    toolbar_button_event, validate_dropped_apk, ControlMessage, DecoderChain, DisplayConfig,
+    DisplayError, H264Decoder, ScrcpyStreamHandle, StreamState, ToolbarButton, TouchAction,
+    UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
 };
 
 struct FailingHardwareDecoder;
@@ -383,4 +384,52 @@ fn live_h264_scrcpy_stream_decodes_real_frame_and_receives_control_messages() {
 
     stream.stop();
     let _ = server.join();
+}
+
+#[test]
+fn update_banner_hit_test_detects_install_and_dismiss_buttons() {
+    let note = UpdateNotification::Available {
+        latest_version: "0.2.0".to_string(),
+        summary: "Faster sync".to_string(),
+    };
+    let win = (440, 820);
+    assert_eq!(
+        hit_test_update_banner((360.0, 66.0), win, &note),
+        Some(UpdateBannerAction::Install)
+    );
+    assert_eq!(
+        hit_test_update_banner((410.0, 66.0), win, &note),
+        Some(UpdateBannerAction::Dismiss)
+    );
+    assert_eq!(hit_test_update_banner((200.0, 200.0), win, &note), None);
+    assert_eq!(
+        hit_test_update_banner((360.0, 66.0), win, &UpdateNotification::None),
+        None
+    );
+}
+
+#[test]
+fn render_ui_frame_draws_update_notification_banner_without_panic() {
+    let mut canvas = Canvas::new(440, 820);
+    let status = ViewerStatusInfo::default();
+    let note = UpdateNotification::Available {
+        latest_version: "0.2.0".to_string(),
+        summary: "Release notes".to_string(),
+    };
+    render_ui_frame(
+        &mut canvas,
+        &status,
+        (720, 1280),
+        None,
+        None,
+        None,
+        1,
+        false,
+        None,
+        &StreamState::Standby,
+        &note,
+    );
+    // Verify the banner rendered non-black border pixels at y=44.
+    let idx = ((45 * 440) + 100) * 4;
+    assert!(canvas.pixels[idx + 1] > 100);
 }

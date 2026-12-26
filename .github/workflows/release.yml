@@ -1,0 +1,152 @@
+name: DroidLite Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app -> target"
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          } else {
+            $cargoToml = Get-Content -Path "app/Cargo.toml" -Raw
+            if ($cargoToml -match '(?ms)^\[package\].*?^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw "Failed to parse [package].version from app/Cargo.toml"
+            }
+          }
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved APP_VERSION=$version"
+
+      - name: Run workspace tests
+        working-directory: app
+        shell: pwsh
+        run: cargo test --workspace --locked
+
+      - name: Build Windows x86_64 release binary
+        working-directory: app
+        shell: pwsh
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin droidlite
+
+      - name: Build Windows Setup installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $isccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+          if ($isccCmd) {
+            $iscc = $isccCmd.Source
+          } elseif (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          } elseif (Test-Path "C:\Program Files\Inno Setup 6\ISCC.exe") {
+            $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe"
+          } else {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "ISCC.exe not found at $iscc"
+          }
+          & $iscc "/DAppVersion=$env:APP_VERSION" "installer\windows\droidlite.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package Windows release assets and SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $binSrc = "app\target\x86_64-pc-windows-msvc\release\droidlite.exe"
+          $rawDest = "dist\droidlite-windows-x86_64.exe"
+          Copy-Item -Path $binSrc -Destination $rawDest -Force
+          $rawHash = (Get-FileHash -Path $rawDest -Algorithm SHA256).Hash.ToLower()
+          "$rawHash  droidlite-windows-x86_64.exe" | Set-Content -Path "$rawDest.sha256" -Encoding utf8 -NoNewline
+
+          $setupName = "DroidLite-Setup-$($env:APP_VERSION)-x64.exe"
+          $setupSrc = "installer\windows\output\$setupName"
+          $setupDest = "dist\$setupName"
+          Copy-Item -Path $setupSrc -Destination $setupDest -Force
+          $setupHash = (Get-FileHash -Path $setupDest -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  $setupName" | Set-Content -Path "$setupDest.sha256" -Encoding utf8 -NoNewline
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: droidlite-windows-release
+          path: dist/*
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "app -> target"
+
+      - name: Install Linux graphics dependencies
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbcommon-dev libwayland-dev pkg-config
+
+      - name: Run workspace tests
+        working-directory: app
+        run: cargo test --workspace --locked
+
+      - name: Build Linux x86_64 release binary
+        working-directory: app
+        run: cargo build --release --locked --bin droidlite
+
+      - name: Package Linux release asset and SHA-256
+        run: |
+          mkdir -p dist
+          cp app/target/release/droidlite dist/droidlite-linux-x86_64
+          (cd dist && sha256sum droidlite-linux-x86_64 > droidlite-linux-x86_64.sha256)
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: droidlite-linux-release
+          path: dist/*
+
+  publish-release:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

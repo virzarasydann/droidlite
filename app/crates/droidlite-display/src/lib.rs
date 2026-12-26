@@ -20,9 +20,10 @@ pub use scrcpy::{
 };
 pub use stream::{DecoderFactory, ScrcpyStreamHandle, StreamState};
 pub use viewer::{
-    hit_test_toolbar, map_pointer_to_guest, run_viewer, run_viewer_with_options,
-    toolbar_button_event, validate_dropped_apk, ToolbarButton, ViewerEvent, ViewerOptions,
-    ViewerStatusInfo, TOOLBAR_HEIGHT_PX,
+    hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest, run_viewer,
+    run_viewer_with_options, toolbar_button_event, validate_dropped_apk, ToolbarButton,
+    UpdateBannerAction, UpdateNotification, ViewerEvent, ViewerOptions, ViewerStatusInfo,
+    TOOLBAR_HEIGHT_PX,
 };
 
 use thiserror::Error;

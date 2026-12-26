@@ -6,7 +6,7 @@ use winit::window::Window;
 
 use crate::decoder::VideoFrame;
 use crate::stream::StreamState;
-use crate::viewer::{ToolbarButton, ViewerStatusInfo, TOOLBAR_HEIGHT_PX};
+use crate::viewer::{ToolbarButton, UpdateNotification, ViewerStatusInfo, TOOLBAR_HEIGHT_PX};
 use crate::DisplayError;
 
 #[derive(Clone, Copy)]
@@ -294,6 +294,7 @@ pub fn render_ui_frame(
     landscape: bool,
     live_frame: Option<&VideoFrame>,
     stream_state: &StreamState,
+    update_notification: &UpdateNotification,
 ) {
     let w = canvas.width as i32;
     let h = canvas.height as i32;
@@ -342,6 +343,7 @@ pub fn render_ui_frame(
             canvas.draw_text_clipped(tx + 10, ty + 9, toast_w - 20, msg, 1, TEXT_PRIMARY);
         }
 
+        draw_update_banner(canvas, w, update_notification);
         draw_bottom_toolbar(canvas, w, h, tb_h, hovered_btn, active_btn);
         return;
     }
@@ -352,7 +354,8 @@ pub fn render_ui_frame(
     // Top Android status bar.
     let bar_h = 28;
     canvas.fill_rect(sx, sy, sw, bar_h, BG_STATUS_BAR);
-    canvas.draw_text_clipped(sx + 12, sy + 9, sw - 120, "AOSP 13  x86_64", 1, TEXT_SECONDARY);
+    let top_status = format!("AOSP 13  x86_64  v{}", status.app_version);
+    canvas.draw_text_clipped(sx + 12, sy + 9, sw - 78, &top_status, 1, TEXT_SECONDARY);
 
     // virt_wifi signal bars + battery icon.
     let icon_x = sx + sw - 54;
@@ -516,6 +519,9 @@ pub fn render_ui_frame(
         );
     }
 
+    // Floating GitHub Releases update reminder banner (above dashboard when available).
+    draw_update_banner(canvas, w, update_notification);
+
     // Bottom minimal 48px chrome toolbar (Back, Home, Recents, Rotate).
     draw_bottom_toolbar(canvas, w, h, tb_h, hovered_btn, active_btn);
 
@@ -523,6 +529,73 @@ pub fn render_ui_frame(
     if !status.qemu_ready && w >= 120 {
         canvas.fill_circle(10, 10, 3, ACCENT_ROSE);
     }
+}
+
+fn draw_update_banner(canvas: &mut Canvas, w: i32, note: &UpdateNotification) {
+    if matches!(note, UpdateNotification::None) || w < 220 {
+        return;
+    }
+    let bx = 20;
+    let by = 44;
+    let bw = w - 40;
+    let bh = 44;
+
+    let (bg, border, dot, text, show_install) = match note {
+        UpdateNotification::Available { latest_version, .. } => (
+            Color::rgb(17, 41, 36),
+            ACCENT_MINT,
+            ACCENT_AMBER,
+            format!("UPDATE v{latest_version} AVAILABLE"),
+            true,
+        ),
+        UpdateNotification::Downloading { version } => (
+            Color::rgb(18, 34, 52),
+            ACCENT_CYAN,
+            ACCENT_CYAN,
+            format!("DOWNLOADING v{version}..."),
+            false,
+        ),
+        UpdateNotification::InstalledRestartReady { version } => (
+            Color::rgb(17, 46, 36),
+            ACCENT_MINT,
+            ACCENT_MINT,
+            format!("v{version} READY - RESTART APP"),
+            false,
+        ),
+        UpdateNotification::Error(msg) => (
+            Color::rgb(46, 22, 28),
+            ACCENT_ROSE,
+            ACCENT_ROSE,
+            format!("UPDATE ERR: {msg}"),
+            false,
+        ),
+        UpdateNotification::None => return,
+    };
+
+    canvas.fill_rounded_rect(bx, by, bw, bh, 10, bg);
+    canvas.stroke_rounded_rect(bx, by, bw, bh, 10, 2, border);
+    canvas.fill_circle(bx + 14, by + bh / 2, 4, dot);
+
+    let right_reserve = if show_install { 112 } else { 36 };
+    canvas.draw_text_clipped(bx + 26, by + 18, bw - right_reserve - 28, &text, 1, TEXT_PRIMARY);
+
+    if show_install {
+        let inst_x = w - 116;
+        let inst_w = 70;
+        canvas.fill_rounded_rect(inst_x, by + 10, inst_w, 24, 6, ACCENT_MINT);
+        let lw = Canvas::text_width("INSTALL", 1);
+        canvas.draw_text(
+            inst_x + (inst_w - lw) / 2,
+            by + 18,
+            "INSTALL",
+            1,
+            BG_STATUS_BAR,
+        );
+    }
+
+    let close_x = w - 42;
+    canvas.fill_rounded_rect(close_x, by + 10, 22, 24, 6, Color::rgb(30, 42, 56));
+    canvas.draw_text(close_x + 8, by + 18, "X", 1, TEXT_SECONDARY);
 }
 
 fn draw_bottom_toolbar(

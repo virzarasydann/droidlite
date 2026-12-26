@@ -11,13 +11,15 @@ use droidlite_adb::{
     OsCommandRunner,
 };
 use droidlite_core::{
-    AppPaths, DisplaySpec, HostProbe, ImageManifest, InstanceConfig, SystemHostProbe, TargetOs,
+    check_for_update, cleanup_old_binary_backup, download_and_apply_update, AppPaths, DisplaySpec,
+    HostProbe, ImageManifest, InstanceConfig, OsCurlHttpClient, SystemHostProbe, TargetOs,
+    UpdateCheckResult, UpdateConfig, UpdateInfo,
 };
 use droidlite_display::{
     build_default_decoder_chain, find_ffmpeg_binary, find_scrcpy_server_jar,
     run_viewer_with_options, start_scrcpy_session, DecoderChain, DisplayConfig,
-    ScrcpyServerProcess, ScrcpyStreamHandle, SoftwareFallbackDecoder, ViewerEvent, ViewerOptions,
-    ViewerStatusInfo,
+    ScrcpyServerProcess, ScrcpyStreamHandle, SoftwareFallbackDecoder, UpdateNotification,
+    ViewerEvent, ViewerOptions, ViewerStatusInfo,
 };
 use droidlite_vmm::QemuHeadlessBackend;
 
@@ -93,6 +95,53 @@ pub enum Command {
     },
     /// Check host readiness (hypervisor, RAM, disk, adb, flutter, base image, lockfile).
     Doctor,
+    /// Check GitHub Releases for a newer DroidLite version and update online without reinstalling.
+    Update {
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+}
+
+pub fn find_qemu_binary(data_root: &Path) -> Option<PathBuf> {
+    let qemu_name = if cfg!(target_os = "windows") {
+        "qemu-system-x86_64.exe"
+    } else {
+        "qemu-system-x86_64"
+    };
+    if let Some(p) = which_in_path(qemu_name) {
+        return Some(p);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join(qemu_name),
+                dir.join("qemu").join(qemu_name),
+                dir.join("tools").join("qemu").join(qemu_name),
+            ] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let data_candidate = data_root.join("tools").join("qemu").join(qemu_name);
+    if data_candidate.is_file() {
+        return Some(data_candidate);
+    }
+    if cfg!(target_os = "windows") {
+        for win_path in [
+            r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+            r"C:\Program Files (x86)\qemu\qemu-system-x86_64.exe",
+        ] {
+            let p = PathBuf::from(win_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 pub fn which_in_path_pub(name: &str) -> Option<PathBuf> {
@@ -131,12 +180,7 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         TargetOs::Linux => if accel_ready { "KVM ready" } else { "KVM missing" },
         TargetOs::Windows => if accel_ready { "WHPX ready" } else { "WHPX missing" },
     };
-    let qemu_name = if cfg!(target_os = "windows") {
-        "qemu-system-x86_64.exe"
-    } else {
-        "qemu-system-x86_64"
-    };
-    let qemu_ready = which_in_path(qemu_name).is_some();
+    let qemu_ready = find_qemu_binary(&paths.data_root).is_some();
     let adb_path = find_adb_binary(None).ok();
     let adb_ready = adb_path.is_some();
     let flutter_ready = find_flutter_binary(None).is_ok();
@@ -156,6 +200,7 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
     };
 
     ViewerStatusInfo {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
         accel_ready,
         qemu_ready,
         adb_ready,
@@ -179,24 +224,44 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
     }
 }
 
-fn make_real_app() -> DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe> {
+fn make_real_app_for(paths: &AppPaths) -> DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe> {
     let adb_bin = find_adb_binary(None).unwrap_or_else(|_| {
         PathBuf::from(if cfg!(target_os = "windows") { "adb.exe" } else { "adb" })
     });
-    let flutter_name = if cfg!(target_os = "windows") {
-        "flutter.bat"
-    } else {
-        "flutter"
-    };
-    DroidLiteApp::new(
+    let flutter_bin = find_flutter_binary(None).ok();
+    let mut app = DroidLiteApp::new(
         QemuHeadlessBackend::new(),
         AdbClient::new(adb_bin, OsCommandRunner),
         SystemHostProbe,
     )
-    .with_flutter_bin(which_in_path(flutter_name))
+    .with_flutter_bin(flutter_bin);
+    if let Some(qemu) = find_qemu_binary(&paths.data_root) {
+        app = app.with_qemu_bin(qemu);
+    }
+    app
+}
+
+fn make_real_app() -> DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe> {
+    match AppPaths::resolve("default") {
+        Ok(p) => make_real_app_for(&p),
+        Err(_) => {
+            let adb_bin = find_adb_binary(None).unwrap_or_else(|_| {
+                PathBuf::from(if cfg!(target_os = "windows") { "adb.exe" } else { "adb" })
+            });
+            DroidLiteApp::new(
+                QemuHeadlessBackend::new(),
+                AdbClient::new(adb_bin, OsCommandRunner),
+                SystemHostProbe,
+            )
+            .with_flutter_bin(find_flutter_binary(None).ok())
+        }
+    }
 }
 
 pub fn run_from_env() -> i32 {
+    if let Ok(exe) = std::env::current_exe() {
+        cleanup_old_binary_backup(&exe);
+    }
     let cli = Cli::parse();
     let paths = match AppPaths::resolve(&cli.instance) {
         Ok(p) => p,
@@ -211,6 +276,131 @@ pub fn run_from_env() -> i32 {
         None => {
             let probe = SystemHostProbe;
             let status = build_status_info(&paths, &cfg, &probe);
+            let live_status = Arc::new(Mutex::new(status.clone()));
+            let update_notification = Arc::new(Mutex::new(UpdateNotification::None));
+            let pending_update: Arc<Mutex<Option<UpdateInfo>>> = Arc::new(Mutex::new(None));
+            let interactive = cli.screenshot.is_none();
+
+            let auto_app: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>> =
+                Arc::new(Mutex::new(None));
+            let mut active_stream: Option<Arc<ScrcpyStreamHandle>> = None;
+            let _scrcpy_proc_holder: Arc<Mutex<Option<ScrcpyServerProcess>>> =
+                Arc::new(Mutex::new(None));
+
+            if interactive {
+                // 1) Background GitHub Releases update checker (online notification reminder).
+                let upd_cfg = UpdateConfig::load_or_default(&paths.data_root.join("update.toml"));
+                if upd_cfg.check_on_startup {
+                    let note_bg = Arc::clone(&update_notification);
+                    let info_bg = Arc::clone(&pending_update);
+                    let repo = upd_cfg.repo.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(UpdateCheckResult::UpdateAvailable(info)) = check_for_update(
+                            &OsCurlHttpClient,
+                            &repo,
+                            env!("CARGO_PKG_VERSION"),
+                            TargetOs::current(),
+                        ) {
+                            let summary = info
+                                .release_notes
+                                .lines()
+                                .next()
+                                .unwrap_or("New release available on GitHub")
+                                .to_string();
+                            let latest = info.latest_version.clone();
+                            if let Ok(mut slot) = info_bg.lock() {
+                                *slot = Some(info);
+                            }
+                            if let Ok(mut note) = note_bg.lock() {
+                                *note = UpdateNotification::Available {
+                                    latest_version: latest,
+                                    summary,
+                                };
+                            }
+                        }
+                    });
+                }
+
+                // 2) Auto-connect shared Android SDK ADB server (and auto-boot VM if ready) so
+                // `flutter devices` detects 127.0.0.1:<port> automatically on Windows & Linux.
+                let paths_bg = paths.clone();
+                let cfg_bg = cfg.clone();
+                let status_bg = Arc::clone(&live_status);
+                let app_bg = Arc::clone(&auto_app);
+                let scrcpy_bg = Arc::clone(&_scrcpy_proc_holder);
+                let serial_bg = format!("127.0.0.1:{}", cfg.adb_port);
+                let has_stream_jar = find_scrcpy_server_jar(&paths.data_root).is_some();
+                if has_stream_jar {
+                    active_stream = Some(Arc::new(ScrcpyStreamHandle::connect(
+                        cfg.stream_port,
+                        Box::new(|w, h| build_default_decoder_chain(w, h)),
+                    )));
+                }
+                std::thread::spawn(move || {
+                    let Ok(adb_bin) = find_adb_binary(None) else {
+                        return;
+                    };
+                    let adb = AdbClient::new(adb_bin.clone(), OsCommandRunner);
+                    let _ = adb.start_server();
+                    let _ = droidlite_adb::cleanup_stale_adb_endpoints(&adb, cfg_bg.adb_port);
+
+                    let mut connected = adb
+                        .connect_with_retry(
+                            cfg_bg.adb_port,
+                            2,
+                            std::time::Duration::from_millis(300),
+                        )
+                        .ok()
+                        == Some(AdbDeviceState::Device);
+
+                    if !connected {
+                        let base_img = paths_bg.base_dir.join("system.img");
+                        let has_qemu = find_qemu_binary(&paths_bg.data_root).is_some();
+                        let probe = SystemHostProbe;
+                        let has_accel = match probe.target_os() {
+                            TargetOs::Linux => probe.has_kvm(),
+                            TargetOs::Windows => probe.has_whpx(),
+                        };
+                        if has_qemu && has_accel && base_img.is_file() {
+                            let mut instance = make_real_app_for(&paths_bg);
+                            if instance.start(&paths_bg, &cfg_bg, false, false, false).is_ok() {
+                                let _ = instance.prepare_flutter_session(&cfg_bg, &[]);
+                                connected = true;
+                                if let Ok(mut slot) = app_bg.lock() {
+                                    *slot = Some(instance);
+                                }
+                            }
+                        }
+                    }
+
+                    if connected {
+                        if let Ok(mut st) = status_bg.lock() {
+                            st.adb_ready = true;
+                            st.adb_label = format!("{serial_bg}  connected");
+                            st.flutter_label = "ready for flutter devices".to_string();
+                        }
+                        if let Some(jar_path) = find_scrcpy_server_jar(&paths_bg.data_root) {
+                            let display_cfg = DisplayConfig::for_flutter_smooth(
+                                serial_bg.clone(),
+                                cfg_bg.stream_port,
+                                jar_path,
+                            );
+                            if let Ok(session) = start_scrcpy_session(&adb, &display_cfg) {
+                                if let Ok(proc_h) = ScrcpyServerProcess::spawn(
+                                    &adb_bin,
+                                    &serial_bg,
+                                    &session.launch_args,
+                                ) {
+                                    if let Ok(mut slot) = scrcpy_bg.lock() {
+                                        *slot = Some(proc_h);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
             let decoder = match DecoderChain::new(vec![Box::new(SoftwareFallbackDecoder)]) {
                 Ok(d) => d,
                 Err(e) => {
@@ -227,14 +417,67 @@ pub fn run_from_env() -> i32 {
                 screenshot_path: cli.screenshot,
                 screenshot_frames: 120,
                 status,
-                stream: None,
+                stream: active_stream,
+                live_status: if interactive { Some(live_status) } else { None },
+                update_notification: if interactive {
+                    Some(Arc::clone(&update_notification))
+                } else {
+                    None
+                },
             };
-            if let Err(e) = run_viewer_with_options(
+
+            let updates_dir = paths.data_root.join("updates");
+            let note_on_click = Arc::clone(&update_notification);
+            let info_on_click = Arc::clone(&pending_update);
+            let serial_drop = format!("127.0.0.1:{}", cfg.adb_port);
+            let viewer_res = run_viewer_with_options(
                 display_cfg,
                 decoder,
                 opts,
-                Box::new(|_ev: ViewerEvent| {}),
-            ) {
+                Box::new(move |ev: ViewerEvent| match ev {
+                    ViewerEvent::DropApk(ref path) => {
+                        if let Ok(adb_bin) = find_adb_binary(None) {
+                            let client = AdbClient::new(adb_bin, OsCommandRunner);
+                            let _ = client.install_apk(&serial_drop, Path::new(path));
+                        }
+                    }
+                    ViewerEvent::InstallUpdate => {
+                        let maybe_info = info_on_click.lock().ok().and_then(|g| g.clone());
+                        if let Some(info) = maybe_info {
+                            let note_done = Arc::clone(&note_on_click);
+                            let upd_dir = updates_dir.clone();
+                            std::thread::spawn(move || {
+                                let res = std::env::current_exe()
+                                    .map_err(|e| droidlite_core::CoreError::Io(e.to_string()))
+                                    .and_then(|exe| {
+                                        download_and_apply_update(
+                                            &OsCurlHttpClient,
+                                            &info,
+                                            &upd_dir,
+                                            &exe,
+                                            TargetOs::current(),
+                                        )
+                                    });
+                                if let Ok(mut note) = note_done.lock() {
+                                    *note = match res {
+                                        Ok(_) => UpdateNotification::InstalledRestartReady {
+                                            version: info.latest_version,
+                                        },
+                                        Err(e) => UpdateNotification::Error(e.to_string()),
+                                    };
+                                }
+                            });
+                        }
+                    }
+                    _ => {}
+                }),
+            );
+            if let Ok(mut slot) = auto_app.lock() {
+                if let Some(mut instance) = slot.take() {
+                    let _ = instance.stop(&paths, None);
+                }
+            }
+            if let Err(e) = viewer_res {
                 eprintln!("error: {e}");
                 return 1;
             }
@@ -345,6 +588,8 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: stream_handle,
+                live_status: None,
+                update_notification: None,
             };
             let adb_for_drop = find_adb_binary(None).ok();
             let viewer_res = run_viewer_with_options(
@@ -441,6 +686,8 @@ pub fn run_from_env() -> i32 {
                 screenshot_frames: 120,
                 status,
                 stream: stream_handle,
+                live_status: None,
+                update_notification: None,
             };
             let viewer_res = run_viewer_with_options(
                 display_cfg,
@@ -510,6 +757,66 @@ pub fn run_from_env() -> i32 {
                 println!("[{badge:4}] {:16} {}", check.name, check.detail);
             }
             0
+        }
+        Some(Command::Update { check, repo }) => {
+            let cfg_path = paths.data_root.join("update.toml");
+            let mut upd_cfg = UpdateConfig::load_or_default(&cfg_path);
+            if let Some(r) = repo {
+                upd_cfg.repo = r;
+                let _ = upd_cfg.save(&cfg_path);
+            }
+            match check_for_update(
+                &OsCurlHttpClient,
+                &upd_cfg.repo,
+                env!("CARGO_PKG_VERSION"),
+                TargetOs::current(),
+            ) {
+                Ok(UpdateCheckResult::UpToDate { current_version }) => {
+                    println!("DroidLite v{current_version} is already up to date ({}).", upd_cfg.repo);
+                    0
+                }
+                Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                    println!(
+                        "Update available: v{} -> v{} ({})",
+                        info.current_version, info.latest_version, info.asset_name
+                    );
+                    if check {
+                        println!("Run `droidlite update` to download and install automatically.");
+                        return 0;
+                    }
+                    let exe = match std::env::current_exe() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            eprintln!("error: failed to locate current executable: {e}");
+                            return 1;
+                        }
+                    };
+                    match download_and_apply_update(
+                        &OsCurlHttpClient,
+                        &info,
+                        &paths.data_root.join("updates"),
+                        &exe,
+                        TargetOs::current(),
+                    ) {
+                        Ok(path) => {
+                            println!(
+                                "Updated {} to v{}. Restart DroidLite to use the new version.",
+                                path.display(),
+                                info.latest_version
+                            );
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("error: update failed: {e}");
+                            1
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: update check failed for '{}': {e}", upd_cfg.repo);
+                    1
+                }
+            }
         }
     }
 }

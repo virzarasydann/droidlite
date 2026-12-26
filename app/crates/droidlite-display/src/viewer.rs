@@ -25,15 +25,40 @@ pub enum ToolbarButton {
     Rotate,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateBannerAction {
+    Install,
+    Dismiss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateNotification {
+    #[default]
+    None,
+    Available {
+        latest_version: String,
+        summary: String,
+    },
+    Downloading {
+        version: String,
+    },
+    InstalledRestartReady {
+        version: String,
+    },
+    Error(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewerEvent {
     Control(ControlMessage),
     DropApk(PathBuf),
+    InstallUpdate,
     CloseRequested,
 }
 
 #[derive(Debug, Clone)]
 pub struct ViewerStatusInfo {
+    pub app_version: String,
     pub accel_ready: bool,
     pub qemu_ready: bool,
     pub adb_ready: bool,
@@ -51,6 +76,7 @@ pub struct ViewerStatusInfo {
 impl Default for ViewerStatusInfo {
     fn default() -> Self {
         Self {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
             accel_ready: false,
             qemu_ready: false,
             adb_ready: false,
@@ -73,6 +99,8 @@ pub struct ViewerOptions {
     pub screenshot_frames: u64,
     pub status: ViewerStatusInfo,
     pub stream: Option<Arc<ScrcpyStreamHandle>>,
+    pub live_status: Option<Arc<Mutex<ViewerStatusInfo>>>,
+    pub update_notification: Option<Arc<Mutex<UpdateNotification>>>,
 }
 
 impl Default for ViewerOptions {
@@ -82,8 +110,35 @@ impl Default for ViewerOptions {
             screenshot_frames: 120,
             status: ViewerStatusInfo::default(),
             stream: None,
+            live_status: None,
+            update_notification: None,
         }
     }
+}
+
+pub fn hit_test_update_banner(
+    win_pos: (f32, f32),
+    win_size: (u32, u32),
+    notification: &UpdateNotification,
+) -> Option<UpdateBannerAction> {
+    if matches!(notification, UpdateNotification::None) || win_size.0 < 220 {
+        return None;
+    }
+    let (x, y) = win_pos;
+    if !(44.0..=88.0).contains(&y) {
+        return None;
+    }
+    let w = win_size.0 as f32;
+    if x >= w - 42.0 && x <= w - 20.0 {
+        return Some(UpdateBannerAction::Dismiss);
+    }
+    if matches!(notification, UpdateNotification::Available { .. })
+        && x >= w - 116.0
+        && x <= w - 46.0
+    {
+        return Some(UpdateBannerAction::Install);
+    }
+    None
 }
 
 pub fn validate_dropped_apk(path: &Path) -> Result<PathBuf, DisplayError> {
@@ -242,7 +297,9 @@ pub fn run_viewer_with_options(
     let first_err_cb = Arc::clone(&first_err);
     let screenshot_path = options.screenshot_path.clone();
     let screenshot_frames = options.screenshot_frames.max(1);
-    let status = options.status.clone();
+    let mut status = options.status.clone();
+    let live_status_opt = options.live_status.clone();
+    let update_note_opt = options.update_notification.clone();
     let stream_opt = options.stream.clone();
 
     let dispatch_control = |msg: ControlMessage, stream_ref: &Option<Arc<ScrcpyStreamHandle>>| {
@@ -322,6 +379,37 @@ pub fn run_viewer_with_options(
                 let win_size = (size.width, size.height);
                 match state {
                     ElementState::Pressed => {
+                        if let Some(ref note_arc) = update_note_opt {
+                            let current_note = note_arc
+                                .lock()
+                                .map(|n| n.clone())
+                                .unwrap_or(UpdateNotification::None);
+                            if let Some(action) =
+                                hit_test_update_banner(cursor_pos, win_size, &current_note)
+                            {
+                                match action {
+                                    UpdateBannerAction::Install => {
+                                        if let UpdateNotification::Available {
+                                            latest_version, ..
+                                        } = current_note
+                                        {
+                                            if let Ok(mut slot) = note_arc.lock() {
+                                                *slot = UpdateNotification::Downloading {
+                                                    version: latest_version,
+                                                };
+                                            }
+                                            on_event(ViewerEvent::InstallUpdate);
+                                        }
+                                    }
+                                    UpdateBannerAction::Dismiss => {
+                                        if let Ok(mut slot) = note_arc.lock() {
+                                            *slot = UpdateNotification::None;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                        }
                         if let Some(btn) = hit_test_toolbar(cursor_pos, win_size) {
                             active_btn = Some(btn);
                             if btn == ToolbarButton::Rotate {
@@ -449,6 +537,15 @@ pub fn run_viewer_with_options(
                 }
             },
             WindowEvent::RedrawRequested => {
+                if let Some(ref live_arc) = live_status_opt {
+                    if let Ok(guard) = live_arc.lock() {
+                        status = guard.clone();
+                    }
+                }
+                let update_note = update_note_opt
+                    .as_ref()
+                    .and_then(|n| n.lock().ok().map(|g| g.clone()))
+                    .unwrap_or(UpdateNotification::None);
                 let stream_state = if let Some(stream) = &stream_opt {
                     if let Some((seq, frame)) = stream.take_if_newer(last_frame_seq) {
                         last_frame_seq = seq;
@@ -472,6 +569,7 @@ pub fn run_viewer_with_options(
                     landscape,
                     current_live_frame.as_ref(),
                     &stream_state,
+                    &update_note,
                 );
                 if let Err(e) = renderer.render(&canvas) {
                     if let Ok(mut slot) = first_err_cb.lock() {

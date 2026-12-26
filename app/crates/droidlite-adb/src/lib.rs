@@ -2,7 +2,7 @@ pub mod discovery;
 pub mod flutter;
 pub mod tuning;
 
-pub use discovery::{find_adb_binary, find_adb_binary_in};
+pub use discovery::{find_adb_binary, find_adb_binary_in, find_adb_binary_with_sdk};
 pub use flutter::{
     build_flutter_run_args, cleanup_stale_adb_endpoints, find_flutter_binary,
     find_flutter_binary_in, setup_flutter_port_reverses, wait_for_flutter_device,
@@ -112,6 +112,43 @@ impl<R: CommandRunner> AdbClient<R> {
 
     pub fn adb_bin(&self) -> &Path {
         &self.adb_bin
+    }
+
+    pub fn start_server(&self) -> Result<(), AdbError> {
+        let args = vec![OsString::from("start-server")];
+        let out = self.runner.run(&self.adb_bin, &args)?;
+        if out.status_code != 0 {
+            return Err(AdbError::CommandFailed(format!(
+                "adb start-server failed ({}): {}",
+                out.status_code,
+                out.stderr.trim()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn connect_with_retry(
+        &self,
+        port: u16,
+        attempts: u32,
+        delay: std::time::Duration,
+    ) -> Result<AdbDeviceState, AdbError> {
+        let _ = self.start_server();
+        let mut last = AdbDeviceState::Disconnected;
+        for idx in 0..attempts.max(1) {
+            match self.connect(port) {
+                Ok(state @ (AdbDeviceState::Device | AdbDeviceState::Unauthorized)) => {
+                    return Ok(state);
+                }
+                Ok(state) => last = state,
+                Err(_) if idx + 1 < attempts => {}
+                Err(e) => return Err(e),
+            }
+            if idx + 1 < attempts {
+                std::thread::sleep(delay);
+            }
+        }
+        Ok(last)
     }
 
     pub fn connect(&self, port: u16) -> Result<AdbDeviceState, AdbError> {

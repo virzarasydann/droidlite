@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use droidlite_core::{
-    acquire_lock, create_qcow2_overlay, evaluate_snapshot_compatibility, release_lock,
-    reset_overlay, run_preflight, verify_sha256, AccelKind, AppPaths, CoreError, DisplaySpec,
-    GpuMode, HostProbe, InstanceConfig, InstanceLock, OverlayRunner, PidChecker, SnapshotDecision,
-    SnapshotMeta, TargetOs,
+    acquire_lock, check_for_update, create_qcow2_overlay, download_and_apply_update,
+    evaluate_snapshot_compatibility, is_newer_version, release_lock, reset_overlay,
+    run_preflight, verify_sha256, AccelKind, AppPaths, CoreError, DisplaySpec, GpuMode, HostProbe,
+    InstanceConfig, InstanceLock, OverlayRunner, PidChecker, SemVer, SnapshotDecision,
+    SnapshotMeta, TargetOs, UpdateCheckResult, UpdateHttpClient,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -375,4 +376,118 @@ fn preflight_refuses_missing_accel_without_override_and_warns_with_override() {
         run_preflight(&busy_port, &cfg, Path::new("."), false),
         Err(CoreError::PreflightFailed(_))
     ));
+}
+
+struct MockUpdateHttp {
+    json: String,
+    sha_text: String,
+    payload: Vec<u8>,
+}
+
+impl UpdateHttpClient for MockUpdateHttp {
+    fn get_text(&self, url: &str) -> Result<String, CoreError> {
+        if url.ends_with(".sha256") {
+            Ok(self.sha_text.clone())
+        } else {
+            Ok(self.json.clone())
+        }
+    }
+
+    fn download_file(&self, _url: &str, dest: &Path) -> Result<(), CoreError> {
+        fs::write(dest, &self.payload).unwrap();
+        Ok(())
+    }
+}
+
+#[test]
+fn semver_compares_tags_and_prereleases() {
+    assert!(is_newer_version("v0.2.0", "0.1.0"));
+    assert!(is_newer_version("v1.0.0", "1.0.0-beta.1"));
+    assert!(!is_newer_version("v0.1.0", "0.1.0"));
+    assert!(!is_newer_version("v0.0.9", "0.1.0"));
+    assert_eq!(SemVer::parse("v1.2.3").unwrap().patch, 3);
+}
+
+#[test]
+fn check_for_update_detects_newer_github_release_and_selects_windows_and_linux_assets() {
+    let json = r#"{
+      "tag_name": "v0.2.0",
+      "body": "Faster Windows Flutter sync",
+      "html_url": "https://github.com/virzarasydann/droidlite/releases/tag/v0.2.0",
+      "assets": [
+        {"name": "droidlite-windows-x86_64.exe", "browser_download_url": "https://example.com/win.exe", "size": 100},
+        {"name": "droidlite-windows-x86_64.exe.sha256", "browser_download_url": "https://example.com/win.exe.sha256", "size": 64},
+        {"name": "droidlite-linux-x86_64", "browser_download_url": "https://example.com/lin", "size": 90},
+        {"name": "droidlite-linux-x86_64.sha256", "browser_download_url": "https://example.com/lin.sha256", "size": 64}
+      ]
+    }"#;
+    let http = MockUpdateHttp {
+        json: json.to_string(),
+        sha_text: String::new(),
+        payload: Vec::new(),
+    };
+
+    match check_for_update(&http, "virzarasydann/droidlite", "0.1.0", TargetOs::Windows).unwrap() {
+        UpdateCheckResult::UpdateAvailable(info) => {
+            assert_eq!(info.latest_version, "0.2.0");
+            assert_eq!(info.asset_name, "droidlite-windows-x86_64.exe");
+            assert!(info.sha256_url.is_some());
+        }
+        other => panic!("expected update available, got {other:?}"),
+    }
+
+    match check_for_update(&http, "virzarasydann/droidlite", "0.1.0", TargetOs::Linux).unwrap() {
+        UpdateCheckResult::UpdateAvailable(info) => {
+            assert_eq!(info.asset_name, "droidlite-linux-x86_64");
+        }
+        other => panic!("expected update available, got {other:?}"),
+    }
+
+    assert!(matches!(
+        check_for_update(&http, "virzarasydann/droidlite", "0.2.0", TargetOs::Windows).unwrap(),
+        UpdateCheckResult::UpToDate { .. }
+    ));
+}
+
+#[test]
+fn download_and_apply_update_verifies_sha256_and_replaces_binary_in_place() {
+    let dir = unique_temp_dir("updater");
+    let current_exe = dir.join("droidlite.exe");
+    let updates_dir = dir.join("updates");
+    fs::write(&current_exe, b"old-binary").unwrap();
+
+    let payload = b"new-binary-v0.2.0".to_vec();
+    let probe_file = dir.join("probe.bin");
+    fs::write(&probe_file, &payload).unwrap();
+    let actual_sha = match verify_sha256(&probe_file, "0000").unwrap_err() {
+        CoreError::ChecksumMismatch { actual, .. } => actual,
+        other => panic!("unexpected err: {other:?}"),
+    };
+
+    let json = r#"{
+      "tag_name": "v0.2.0",
+      "body": "Notes",
+      "html_url": "https://example.com/release",
+      "assets": [
+        {"name": "droidlite-windows-x86_64.exe", "browser_download_url": "https://example.com/win.exe", "size": 17},
+        {"name": "droidlite-windows-x86_64.exe.sha256", "browser_download_url": "https://example.com/win.exe.sha256", "size": 64}
+      ]
+    }"#;
+    let http = MockUpdateHttp {
+        json: json.to_string(),
+        sha_text: format!("{actual_sha}  droidlite-windows-x86_64.exe\n"),
+        payload: payload.clone(),
+    };
+
+    let info = match check_for_update(&http, "virzarasydann/droidlite", "0.1.0", TargetOs::Windows).unwrap() {
+        UpdateCheckResult::UpdateAvailable(i) => i,
+        other => panic!("unexpected: {other:?}"),
+    };
+    download_and_apply_update(&http, &info, &updates_dir, &current_exe, TargetOs::Windows).unwrap();
+    assert_eq!(fs::read(&current_exe).unwrap(), payload);
+    assert_eq!(
+        fs::read(dir.join("droidlite.exe.old")).unwrap(),
+        b"old-binary"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -25,8 +25,8 @@ use droidlite_adb::{
 };
 use droidlite_core::{
     check_for_update, cleanup_old_binary_backup, download_and_apply_update, AppPaths, DisplaySpec,
-    HostProbe, ImageManifest, InstanceConfig, OsCurlHttpClient, SystemHostProbe, TargetOs,
-    UpdateCheckResult, UpdateConfig, UpdateInfo,
+    HostProbe, ImageManifest, InstanceConfig, OsCurlHttpClient, SessionLogger, SystemHostProbe,
+    TargetOs, UpdateCheckResult, UpdateConfig, UpdateInfo,
 };
 use droidlite_display::{
     build_default_decoder_chain, find_ffmpeg_binary, find_scrcpy_server_jar,
@@ -315,36 +315,108 @@ pub fn run_from_env() -> i32 {
             let active_serial_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let _scrcpy_proc_holder: Arc<Mutex<Option<ScrcpyServerProcess>>> =
                 Arc::new(Mutex::new(None));
+            let session_logger: Option<Arc<SessionLogger>> = if interactive {
+                SessionLogger::create_in(&paths.logs_dir).ok().map(Arc::new)
+            } else {
+                None
+            };
 
             if interactive {
+                if let Some(ref logger) = session_logger {
+                    let exe_str = std::env::current_exe()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    let host_cpus = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(0);
+                    let gpu_env = std::env::var("DROIDLITE_SDK_GPU")
+                        .unwrap_or_else(|_| "<unset>".to_string());
+                    logger.log(&format!(
+                        "[SESSION] DroidLite v{} os={:?} exe={}",
+                        env!("CARGO_PKG_VERSION"),
+                        TargetOs::current(),
+                        exe_str
+                    ));
+                    logger.log(&format!(
+                        "[SESSION] data_root={} logs_dir={}",
+                        paths.data_root.display(),
+                        paths.logs_dir.display()
+                    ));
+                    logger.log(&format!(
+                        "[SESSION] host_free_ram_mb={} host_cpus={} DROIDLITE_SDK_GPU={}",
+                        probe.free_ram_mb(),
+                        host_cpus,
+                        gpu_env
+                    ));
+                    logger.log(&format!(
+                        "[SESSION] cfg ram_mb={} vcpus={} display={} gpu_mode={:?} adb_port={} stream_port={}",
+                        cfg.ram_mb,
+                        cfg.vcpus,
+                        cfg.display,
+                        cfg.gpu_mode,
+                        cfg.adb_port,
+                        cfg.stream_port
+                    ));
+                    log_line(
+                        &live_status,
+                        None,
+                        &format!("[LOG] {}", logger.session_log_path().display()),
+                    );
+                }
+
                 // 1) Background GitHub Releases update checker (online notification reminder).
                 let upd_cfg = UpdateConfig::load_or_default(&paths.data_root.join("update.toml"));
                 if upd_cfg.check_on_startup {
                     let note_bg = Arc::clone(&update_notification);
                     let info_bg = Arc::clone(&pending_update);
                     let repo = upd_cfg.repo.clone();
+                    let logger_upd = session_logger.clone();
                     std::thread::spawn(move || {
-                        if let Ok(UpdateCheckResult::UpdateAvailable(info)) = check_for_update(
+                        if let Some(ref l) = logger_upd {
+                            l.log(&format!(
+                                "[UPDATE] checking {repo} (current v{})",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
+                        match check_for_update(
                             &OsCurlHttpClient,
                             &repo,
                             env!("CARGO_PKG_VERSION"),
                             TargetOs::current(),
                         ) {
-                            let summary = info
-                                .release_notes
-                                .lines()
-                                .next()
-                                .unwrap_or("New release available on GitHub")
-                                .to_string();
-                            let latest = info.latest_version.clone();
-                            if let Ok(mut slot) = info_bg.lock() {
-                                *slot = Some(info);
+                            Ok(UpdateCheckResult::UpdateAvailable(info)) => {
+                                if let Some(ref l) = logger_upd {
+                                    l.log(&format!(
+                                        "[UPDATE] available v{} -> v{} ({})",
+                                        info.current_version, info.latest_version, info.asset_name
+                                    ));
+                                }
+                                let summary = info
+                                    .release_notes
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("New release available on GitHub")
+                                    .to_string();
+                                let latest = info.latest_version.clone();
+                                if let Ok(mut slot) = info_bg.lock() {
+                                    *slot = Some(info);
+                                }
+                                if let Ok(mut note) = note_bg.lock() {
+                                    *note = UpdateNotification::Available {
+                                        latest_version: latest,
+                                        summary,
+                                    };
+                                }
                             }
-                            if let Ok(mut note) = note_bg.lock() {
-                                *note = UpdateNotification::Available {
-                                    latest_version: latest,
-                                    summary,
-                                };
+                            Ok(UpdateCheckResult::UpToDate { current_version }) => {
+                                if let Some(ref l) = logger_upd {
+                                    l.log(&format!("[UPDATE] up to date (v{current_version})"));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(ref l) = logger_upd {
+                                    l.log(&format!("[UPDATE] check failed: {e}"));
+                                }
                             }
                         }
                     });
@@ -361,6 +433,7 @@ pub fn run_from_env() -> i32 {
                 let serial_bg = Arc::clone(&active_serial_slot);
                 let busy_bg = Arc::clone(&setup_busy);
                 let emu_bg = Arc::clone(&sdk_emu_holder);
+                let logger_bg = session_logger.clone();
                 std::thread::spawn(move || {
                     try_connect_or_boot_vm(
                         paths_bg,
@@ -372,6 +445,7 @@ pub fn run_from_env() -> i32 {
                         slot_bg,
                         serial_bg,
                         busy_bg,
+                        logger_bg,
                         false,
                     );
                 });
@@ -422,6 +496,7 @@ pub fn run_from_env() -> i32 {
             let serial_ctrl = Arc::clone(&active_serial_slot);
             let slot_ctrl = Arc::clone(&stream_slot);
             let busy_setup = Arc::clone(&setup_busy);
+            let logger_ev = session_logger.clone();
             let viewer_res = run_viewer_with_options(
                 display_cfg,
                 decoder,
@@ -495,8 +570,9 @@ pub fn run_from_env() -> i32 {
                         let sl = Arc::clone(&slot_setup);
                         let sr = Arc::clone(&serial_setup);
                         let bs = Arc::clone(&busy_setup);
+                        let lg = logger_ev.clone();
                         std::thread::spawn(move || {
-                            try_connect_or_boot_vm(p, c, st, ap, em, sc, sl, sr, bs, true);
+                            try_connect_or_boot_vm(p, c, st, ap, em, sc, sl, sr, bs, lg, true);
                         });
                     }
                     ViewerEvent::EnableAccelOnly => {
@@ -504,8 +580,9 @@ pub fn run_from_env() -> i32 {
                         let c = cfg_setup.clone();
                         let st = Arc::clone(&status_setup);
                         let bs = Arc::clone(&busy_setup);
+                        let lg = logger_ev.clone();
                         std::thread::spawn(move || {
-                            run_enable_accel_only(p, c, st, bs);
+                            run_enable_accel_only(p, c, st, bs, lg);
                         });
                     }
                     ViewerEvent::InstallUpdate => {
@@ -513,7 +590,18 @@ pub fn run_from_env() -> i32 {
                         if let Some(info) = maybe_info {
                             let note_done = Arc::clone(&note_on_click);
                             let upd_dir = updates_dir.clone();
+                            let lg = logger_ev.clone();
                             std::thread::spawn(move || {
+                                let mut upd_log = String::new();
+                                let start_line = format!(
+                                    "[UPDATE] installing v{} -> v{} ({})",
+                                    info.current_version, info.latest_version, info.asset_name
+                                );
+                                upd_log.push_str(&start_line);
+                                upd_log.push('\n');
+                                if let Some(ref l) = lg {
+                                    l.log(&start_line);
+                                }
                                 let res = std::env::current_exe()
                                     .map_err(|e| droidlite_core::CoreError::Io(e.to_string()))
                                     .and_then(|exe| {
@@ -525,6 +613,20 @@ pub fn run_from_env() -> i32 {
                                             TargetOs::current(),
                                         )
                                     });
+                                let end_line = match &res {
+                                    Ok(path) => format!(
+                                        "[UPDATE] installed v{} at {}",
+                                        info.latest_version,
+                                        path.display()
+                                    ),
+                                    Err(e) => format!("[UPDATE] install failed: {e}"),
+                                };
+                                upd_log.push_str(&end_line);
+                                upd_log.push('\n');
+                                if let Some(ref l) = lg {
+                                    l.log(&end_line);
+                                    let _ = l.write_artifact("update.log", &upd_log);
+                                }
                                 if let Ok(mut note) = note_done.lock() {
                                     *note = match res {
                                         Ok(_) => UpdateNotification::InstalledRestartReady {
@@ -611,15 +713,28 @@ pub fn run_from_env() -> i32 {
                     }
                 }
             }
+            let cli_logger = SessionLogger::create_in(&paths.logs_dir).ok();
             let app = Arc::new(Mutex::new(make_real_app()));
             {
                 let mut guard = app.lock().unwrap();
                 let _ = guard.cleanup_stale_adb(cfg.adb_port);
+                if let Some(ref l) = cli_logger {
+                    l.log(&format!(
+                        "[CLI] start ram={} vcpus={} display={} adb_port={}",
+                        cfg.ram_mb, cfg.vcpus, cfg.display, cfg.adb_port
+                    ));
+                }
                 if let Err(e) = guard.start(&paths, &cfg, quick_boot, cold, allow_slow_tcg) {
+                    if let Some(ref l) = cli_logger {
+                        l.log(&format!("[ERR] start failed: {e}"));
+                    }
                     eprintln!("error: {e}");
                     return 1;
                 }
                 if let Err(e) = guard.prepare_flutter_session(&cfg, &reverse) {
+                    if let Some(ref l) = cli_logger {
+                        l.log(&format!("[WARN] flutter tuning incomplete: {e}"));
+                    }
                     eprintln!("WARN: flutter tuning step incomplete: {e}");
                 }
             }
@@ -722,16 +837,29 @@ pub fn run_from_env() -> i32 {
                 c.device_state(&serial).ok()
             }) == Some(AdbDeviceState::Device);
 
+            let cli_logger = SessionLogger::create_in(&paths.logs_dir).ok();
             let app = Arc::new(Mutex::new(make_real_app()));
             let mut started_vm = false;
             if !adb_ready {
                 let mut guard = app.lock().unwrap();
                 let _ = guard.cleanup_stale_adb(cfg.adb_port);
+                if let Some(ref l) = cli_logger {
+                    l.log(&format!(
+                        "[CLI] flutter-run start ram={} vcpus={} display={} serial={serial}",
+                        cfg.ram_mb, cfg.vcpus, cfg.display
+                    ));
+                }
                 if let Err(e) = guard.start(&paths, &cfg, false, false, allow_slow_tcg) {
+                    if let Some(ref l) = cli_logger {
+                        l.log(&format!("[ERR] flutter-run start failed: {e}"));
+                    }
                     eprintln!("error: {e}");
                     return 1;
                 }
                 if let Err(e) = guard.prepare_flutter_session(&cfg, &reverse) {
+                    if let Some(ref l) = cli_logger {
+                        l.log(&format!("[WARN] flutter tuning incomplete: {e}"));
+                    }
                     eprintln!("WARN: flutter tuning step incomplete: {e}");
                 }
                 started_vm = true;
@@ -855,11 +983,19 @@ pub fn run_from_env() -> i32 {
             0
         }
         Some(Command::Update { check, repo }) => {
+            let upd_logger = SessionLogger::create_in(&paths.logs_dir).ok();
             let cfg_path = paths.data_root.join("update.toml");
             let mut upd_cfg = UpdateConfig::load_or_default(&cfg_path);
             if let Some(r) = repo {
                 upd_cfg.repo = r;
                 let _ = upd_cfg.save(&cfg_path);
+            }
+            if let Some(ref l) = upd_logger {
+                l.log(&format!(
+                    "[UPDATE] cli check repo={} current=v{} check_only={check}",
+                    upd_cfg.repo,
+                    env!("CARGO_PKG_VERSION")
+                ));
             }
             match check_for_update(
                 &OsCurlHttpClient,
@@ -868,21 +1004,34 @@ pub fn run_from_env() -> i32 {
                 TargetOs::current(),
             ) {
                 Ok(UpdateCheckResult::UpToDate { current_version }) => {
+                    if let Some(ref l) = upd_logger {
+                        l.log(&format!("[UPDATE] up to date (v{current_version})"));
+                    }
                     println!("DroidLite v{current_version} is already up to date ({}).", upd_cfg.repo);
                     0
                 }
                 Ok(UpdateCheckResult::UpdateAvailable(info)) => {
-                    println!(
+                    let msg = format!(
                         "Update available: v{} -> v{} ({})",
                         info.current_version, info.latest_version, info.asset_name
                     );
+                    if let Some(ref l) = upd_logger {
+                        l.log(&format!("[UPDATE] {msg}"));
+                    }
+                    println!("{msg}");
                     if check {
                         println!("Run `droidlite update` to download and install automatically.");
                         return 0;
                     }
+                    if let Some(ref l) = upd_logger {
+                        println!("Log file: {}", l.session_log_path().display());
+                    }
                     let exe = match std::env::current_exe() {
                         Ok(p) => p,
                         Err(e) => {
+                            if let Some(ref l) = upd_logger {
+                                l.log(&format!("[UPDATE] current_exe failed: {e}"));
+                            }
                             eprintln!("error: failed to locate current executable: {e}");
                             return 1;
                         }
@@ -895,20 +1044,33 @@ pub fn run_from_env() -> i32 {
                         TargetOs::current(),
                     ) {
                         Ok(path) => {
-                            println!(
+                            let done_msg = format!(
                                 "Updated {} to v{}. Restart DroidLite to use the new version.",
                                 path.display(),
                                 info.latest_version
                             );
+                            if let Some(ref l) = upd_logger {
+                                l.log(&format!("[UPDATE] {done_msg}"));
+                                let _ = l.write_artifact("update.log", &format!("{msg}\n{done_msg}\n"));
+                            }
+                            println!("{done_msg}");
                             0
                         }
                         Err(e) => {
-                            eprintln!("error: update failed: {e}");
+                            let err_msg = format!("update failed: {e}");
+                            if let Some(ref l) = upd_logger {
+                                l.log(&format!("[UPDATE] {err_msg}"));
+                                let _ = l.write_artifact("update.log", &format!("{msg}\n{err_msg}\n"));
+                            }
+                            eprintln!("error: {err_msg}");
                             1
                         }
                     }
                 }
                 Err(e) => {
+                    if let Some(ref l) = upd_logger {
+                        l.log(&format!("[UPDATE] check failed: {e}"));
+                    }
                     eprintln!("error: update check failed for '{}': {e}", upd_cfg.repo);
                     1
                 }
@@ -948,7 +1110,27 @@ impl Drop for BusyGuard {
     }
 }
 
-fn push_phase_log(status_arc: &Arc<Mutex<ViewerStatusInfo>>, line: &str) {
+fn log_line(
+    status_arc: &Arc<Mutex<ViewerStatusInfo>>,
+    logger: Option<&SessionLogger>,
+    line: &str,
+) {
+    if let Some(l) = logger {
+        l.log(line);
+    }
+    if let Ok(mut st) = status_arc.lock() {
+        st.push_log(line);
+    }
+}
+
+fn push_phase_log(
+    status_arc: &Arc<Mutex<ViewerStatusInfo>>,
+    logger: Option<&SessionLogger>,
+    line: &str,
+) {
+    if let Some(l) = logger {
+        l.log(line);
+    }
     if let Ok(mut st) = status_arc.lock() {
         let upper = line.to_ascii_uppercase();
         for (prefix, step) in [
@@ -999,6 +1181,7 @@ fn run_enable_accel_only(
     cfg: InstanceConfig,
     status_arc: Arc<Mutex<ViewerStatusInfo>>,
     busy_flag: Arc<std::sync::atomic::AtomicBool>,
+    logger: Option<Arc<SessionLogger>>,
 ) {
     if busy_flag
         .compare_exchange(
@@ -1024,9 +1207,16 @@ fn run_enable_accel_only(
         };
         st.push_log("[RUN] CHECKING HARDWARE VIRTUALIZATION...");
     }
+    if let Some(ref l) = logger {
+        l.log("[RUN] CHECKING HARDWARE VIRTUALIZATION...");
+    }
 
     let status_prog = Arc::clone(&status_arc);
+    let logger_prog = logger.clone();
     let res = try_enable_hardware_accel(&mut |msg| {
+        if let Some(ref l) = logger_prog {
+            l.log(msg);
+        }
         if let Ok(mut st) = status_prog.lock() {
             st.push_log(msg);
             st.vm_state_label = msg.to_string();
@@ -1043,6 +1233,9 @@ fn run_enable_accel_only(
             Ok(true) => {
                 st.setup_phase = SetupPhase::Idle;
                 st.push_log("[DONE] HARDWARE ACCEL READY!");
+                if let Some(ref l) = logger {
+                    l.log("[DONE] HARDWARE ACCEL READY!");
+                }
             }
             Ok(false) => {
                 let next_step = specific_accel_next_step();
@@ -1051,12 +1244,18 @@ fn run_enable_accel_only(
                 };
                 st.setup_hint = next_step.to_string();
                 st.push_log(format!("[NEXT] {next_step}"));
+                if let Some(ref l) = logger {
+                    l.log(&format!("[NEXT] {next_step}"));
+                }
             }
             Err(e) => {
                 st.push_log(format!("[ERR] {e}"));
                 st.setup_phase = SetupPhase::ActionRequired {
                     next_step: "Check KVM/WHPX settings".to_string(),
                 };
+                if let Some(ref l) = logger {
+                    l.log(&format!("[ERR] {e}"));
+                }
             }
         }
     }
@@ -1078,6 +1277,7 @@ fn specific_accel_next_step() -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn try_connect_or_boot_vm(
     paths: AppPaths,
     mut cfg: InstanceConfig,
@@ -1088,6 +1288,7 @@ fn try_connect_or_boot_vm(
     stream_slot_arc: Arc<Mutex<Option<Arc<ScrcpyStreamHandle>>>>,
     active_serial_arc: Arc<Mutex<Option<String>>>,
     busy_flag: Arc<std::sync::atomic::AtomicBool>,
+    logger: Option<Arc<SessionLogger>>,
     run_setup_first: bool,
 ) {
     if busy_flag
@@ -1116,9 +1317,13 @@ fn try_connect_or_boot_vm(
             st.vm_state_label = "Running auto-setup...".to_string();
             st.push_log("[RUN] AUTO-SETUP STARTED - PLEASE WAIT");
         }
+        if let Some(ref l) = logger {
+            l.log("[RUN] AUTO-SETUP STARTED - PLEASE WAIT");
+        }
         let status_prog = Arc::clone(&status_arc);
+        let logger_prog = logger.clone();
         let res = run_auto_setup(&paths, &mut |msg| {
-            push_phase_log(&status_prog, msg);
+            push_phase_log(&status_prog, logger_prog.as_deref(), msg);
             if let Ok(mut st) = status_prog.lock() {
                 st.vm_state_label = msg.to_string();
             }
@@ -1134,6 +1339,9 @@ fn try_connect_or_boot_vm(
             if let Err(ref e) = res {
                 st.push_log(format!("[ERR] {e}"));
                 st.vm_state_label = e.clone();
+                if let Some(ref l) = logger {
+                    l.log(&format!("[ERR] {e}"));
+                }
             }
         }
     }
@@ -1243,6 +1451,7 @@ fn try_connect_or_boot_vm(
             );
             push_phase_log(
                 &status_arc,
+                logger.as_deref(),
                 &format!(
                     "[INFO] SDK RESOURCES: {} MB RAM, {} vCPU, {} MB HEAP, GPU={}",
                     plan.ram_mb,
@@ -1254,6 +1463,7 @@ fn try_connect_or_boot_vm(
             if plan.low_ram_warning {
                 push_phase_log(
                     &status_arc,
+                    logger.as_deref(),
                     "[WARN] VERY LOW HOST RAM - SYSTEM UI MAY LAG",
                 );
             }
@@ -1273,6 +1483,19 @@ fn try_connect_or_boot_vm(
                 dpi: cfg.display.dpi,
                 console_port: 5554,
             };
+            // Stop any stale emulator left from a prior attempt before spawning on port 5554.
+            if let Ok(mut slot) = sdk_emu_arc.lock() {
+                if let Some(mut old) = slot.take() {
+                    old.stop();
+                }
+            }
+            if let Some(ref l) = logger {
+                l.log(&format!(
+                    "[CMD] {} {}",
+                    emu_bin.display(),
+                    build_sdk_emulator_args(&avd_spec).join(" ")
+                ));
+            }
             if let Ok(mut st) = status_arc.lock() {
                 st.setup_phase = SetupPhase::Running {
                     step: 5,
@@ -1284,23 +1507,32 @@ fn try_connect_or_boot_vm(
                 st.vm_state_label = format!("Booting Android ({} MB RAM)...", plan.ram_mb);
                 st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
             }
+            if let Some(ref l) = logger {
+                l.log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
+            }
             let st_log = Arc::clone(&status_arc);
+            let lg_vm = logger.clone();
             match SdkEmulatorProcess::spawn(&emu_bin, &avd_spec, move |line| {
-                if let Ok(mut st) = st_log.lock() {
-                    st.push_log(line);
-                }
+                log_line(&st_log, lg_vm.as_deref(), &line);
             }) {
                 Ok(emu) => {
                     let emu_serial = emu.serial();
                     if let Ok(mut slot) = sdk_emu_arc.lock() {
                         *slot = Some(emu);
                     }
-                    push_phase_log(&status_arc, &format!("[WAIT] BOOTING {emu_serial}..."));
-                    match droidlite_adb::wait_for_boot_completed_while(
+                    push_phase_log(
+                        &status_arc,
+                        logger.as_deref(),
+                        &format!("[WAIT] BOOTING {emu_serial}..."),
+                    );
+                    let status_diag = Arc::clone(&status_arc);
+                    let logger_diag = logger.clone();
+                    match droidlite_adb::wait_for_boot_completed_with_diagnostics(
                         &adb,
                         &emu_serial,
                         std::time::Duration::from_secs(90),
                         std::time::Duration::from_secs(1),
+                        std::time::Duration::from_secs(10),
                         || {
                             if let Ok(mut slot) = sdk_emu_arc.lock() {
                                 if let Some(emu) = slot.as_mut() {
@@ -1313,9 +1545,16 @@ fn try_connect_or_boot_vm(
                             }
                             Ok(())
                         },
+                        |diag_line| {
+                            push_phase_log(&status_diag, logger_diag.as_deref(), &diag_line);
+                        },
                     ) {
                         Ok(()) => {
-                            push_phase_log(&status_arc, "[WAIT] SETTLING SYSTEM UI...");
+                            push_phase_log(
+                                &status_arc,
+                                logger.as_deref(),
+                                "[WAIT] SETTLING SYSTEM UI...",
+                            );
                             let _ = droidlite_adb::wait_for_system_ui_ready(
                                 &adb,
                                 &emu_serial,
@@ -1329,30 +1568,79 @@ fn try_connect_or_boot_vm(
                             connected_serial = Some(emu_serial);
                         }
                         Err(e) => {
+                            let diag = droidlite_adb::collect_boot_diagnostics(&adb, &emu_serial);
+                            let summary = format!(
+                                "[DIAG] ADB={} BOOT={} ANIM={} SF={}",
+                                diag.device_state,
+                                diag.sys_boot_completed,
+                                diag.bootanim,
+                                diag.surfaceflinger
+                            );
+                            let top_errs = diag.highlight_error_lines(3);
+                            let is_timeout =
+                                matches!(e, droidlite_adb::AdbError::BootTimeout { .. });
+                            let next_step = format_sdk_boot_failure_hint(is_timeout);
+                            let tag = if is_timeout {
+                                "BOOT TIMEOUT"
+                            } else {
+                                "EMULATOR EXITED"
+                            };
+                            log_line(&status_arc, logger.as_deref(), &summary);
+                            for err_line in &top_errs {
+                                log_line(
+                                    &status_arc,
+                                    logger.as_deref(),
+                                    &format!("[DIAG] {err_line}"),
+                                );
+                            }
+                            log_line(
+                                &status_arc,
+                                logger.as_deref(),
+                                &format!("[ERR] {tag}: {e}"),
+                            );
+                            if let Some(ref l) = logger {
+                                if l.write_artifact("boot-diagnostics.log", &diag.format_full_report())
+                                    .is_ok()
+                                {
+                                    log_line(
+                                        &status_arc,
+                                        None,
+                                        &format!("[LOG] SAVED: {}", l.session_dir().display()),
+                                    );
+                                }
+                            }
+                            log_line(
+                                &status_arc,
+                                logger.as_deref(),
+                                &format!("[NEXT] {next_step}"),
+                            );
                             if let Ok(mut st) = status_arc.lock() {
-                                let is_timeout =
-                                    matches!(e, droidlite_adb::AdbError::BootTimeout { .. });
-                                let next_step = format_sdk_boot_failure_hint(is_timeout);
-                                let tag = if is_timeout {
-                                    "BOOT TIMEOUT"
-                                } else {
-                                    "EMULATOR EXITED"
-                                };
-                                st.push_log(format!("[ERR] {tag}: {e}"));
-                                st.push_log(format!("[NEXT] {next_step}"));
                                 st.setup_phase = SetupPhase::ActionRequired {
                                     next_step: next_step.to_string(),
                                 };
+                            }
+                            if let Ok(mut slot) = sdk_emu_arc.lock() {
+                                if let Some(mut old) = slot.take() {
+                                    old.stop();
+                                }
                             }
                             return;
                         }
                     }
                 }
                 Err(e) => {
+                    let next_step = format_sdk_boot_failure_hint(false);
+                    log_line(
+                        &status_arc,
+                        logger.as_deref(),
+                        &format!("[ERR] EMULATOR START FAILED: {e}"),
+                    );
+                    log_line(
+                        &status_arc,
+                        logger.as_deref(),
+                        &format!("[NEXT] {next_step}"),
+                    );
                     if let Ok(mut st) = status_arc.lock() {
-                        let next_step = format_sdk_boot_failure_hint(false);
-                        st.push_log(format!("[ERR] EMULATOR START FAILED: {e}"));
-                        st.push_log(format!("[NEXT] {next_step}"));
                         st.setup_phase = SetupPhase::ActionRequired {
                             next_step: next_step.to_string(),
                         };
@@ -1364,7 +1652,11 @@ fn try_connect_or_boot_vm(
             // Auto-fit guest RAM on laptops with tight free physical memory for non-SDK QEMU.
             if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
                 cfg.ram_mb = 1024;
-                push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
+                push_phase_log(
+                    &status_arc,
+                    logger.as_deref(),
+                    "[INFO] AUTO-FIT RAM TO 1024 MB",
+                );
             }
             if let Ok(mut st) = status_arc.lock() {
                 st.setup_phase = SetupPhase::Running {
@@ -1377,10 +1669,13 @@ fn try_connect_or_boot_vm(
                 st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
                 st.push_log(format!("[RUN] BOOTING ANDROID VM ({} MB RAM)...", cfg.ram_mb));
             }
+            if let Some(ref l) = logger {
+                l.log(&format!("[RUN] BOOTING ANDROID VM ({} MB RAM)...", cfg.ram_mb));
+            }
             let mut instance = make_real_app_for(&paths);
             match instance.start(&paths, &cfg, false, false, false) {
                 Ok(()) => {
-                    push_phase_log(&status_arc, "[OK] ANDROID VM BOOTED");
+                    push_phase_log(&status_arc, logger.as_deref(), "[OK] ANDROID VM BOOTED");
                     let _ = instance.prepare_flutter_session(&cfg, &[]);
                     connected_serial = Some(serial.clone());
                     if let Ok(mut slot) = app_arc.lock() {
@@ -1437,14 +1732,13 @@ fn try_connect_or_boot_vm(
             match start_scrcpy_session(&adb, &display_cfg) {
                 Ok(session) => {
                     let log_arc = Arc::clone(&status_arc);
+                    let lg_sc = logger.clone();
                     match ScrcpyServerProcess::spawn_with_logs(
                         &adb_bin,
                         &live_serial,
                         &session.launch_args,
                         move |line| {
-                            if let Ok(mut st) = log_arc.lock() {
-                                st.push_log(line);
-                            }
+                            log_line(&log_arc, lg_sc.as_deref(), &line);
                         },
                     ) {
                         Ok(proc_h) => {
@@ -1478,13 +1772,12 @@ fn try_connect_or_boot_vm(
         }
 
         let stream_log_arc = Arc::clone(&status_arc);
+        let lg_st = logger.clone();
         let stream_handle = Arc::new(ScrcpyStreamHandle::connect_with_logs(
             cfg.stream_port,
             Box::new(|w, h| build_default_decoder_chain(w, h)),
             move |line| {
-                if let Ok(mut st) = stream_log_arc.lock() {
-                    st.push_log(line);
-                }
+                log_line(&stream_log_arc, lg_st.as_deref(), &line);
             },
         ));
         if let Ok(mut slot) = stream_slot_arc.lock() {

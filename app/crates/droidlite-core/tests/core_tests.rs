@@ -6,10 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use droidlite_core::{
     acquire_lock, check_for_update, create_qcow2_overlay, download_and_apply_update,
-    evaluate_snapshot_compatibility, is_newer_version, release_lock, reset_overlay,
-    run_preflight, verify_sha256, AccelKind, AppPaths, CoreError, DisplaySpec, GpuMode, HostProbe,
-    InstanceConfig, InstanceLock, OverlayRunner, PidChecker, SemVer, SnapshotDecision,
-    SnapshotMeta, TargetOs, UpdateCheckResult, UpdateHttpClient,
+    evaluate_snapshot_compatibility, format_datetime_folder, format_log_timestamp,
+    is_newer_version, prune_old_log_dirs, release_lock, reset_overlay, run_preflight,
+    verify_sha256, AccelKind, AppPaths, CoreError, DisplaySpec, GpuMode, HostProbe,
+    InstanceConfig, InstanceLock, LocalDateTime, OverlayRunner, PidChecker, SemVer,
+    SessionLogger, SnapshotDecision, SnapshotMeta, TargetOs, UpdateCheckResult, UpdateHttpClient,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -172,6 +173,9 @@ fn resolve_with_env_matches_windows_and_linux_layouts() {
     assert!(win
         .instance_dir
         .ends_with(Path::new("DroidLite").join("instances").join("default")));
+    assert!(win
+        .logs_dir
+        .ends_with(Path::new("DroidLite").join("logs")));
 
     let lin = AppPaths::resolve_with_env(
         "default",
@@ -184,10 +188,67 @@ fn resolve_with_env_matches_windows_and_linux_layouts() {
         lin.instance_dir,
         Path::new("/home/dev/.local/share/droidlite/instances/default")
     );
+    assert_eq!(
+        lin.logs_dir,
+        Path::new("/home/dev/.local/share/droidlite/logs")
+    );
     assert!(matches!(
         AppPaths::resolve_with_env("bad/name", None, Some(Path::new("/home/dev")), TargetOs::Linux),
         Err(CoreError::InvalidPath(_))
     ));
+}
+
+#[test]
+fn session_logger_creates_timestamped_folder_writes_logs_artifacts_and_prunes() {
+    let dt = LocalDateTime {
+        year: 2026,
+        month: 12,
+        day: 26,
+        hour: 22,
+        minute: 15,
+        second: 3,
+    };
+    assert_eq!(format_datetime_folder(dt), "2026-12-26_22-15-03");
+    assert_eq!(format_log_timestamp(dt), "2026-12-26 22:15:03");
+
+    let dir = unique_temp_dir("session-logger");
+    let logs_dir = dir.join("logs");
+
+    let logger = SessionLogger::create_in(&logs_dir).unwrap();
+    assert_eq!(logger.session_dir().parent(), Some(logs_dir.as_path()));
+    assert_eq!(logger.session_log_path().file_name().unwrap(), "session.log");
+    logger.log("[INFO] hello");
+    let art_path = logger
+        .write_artifact("boot-diagnostics.log", "adb=offline\n")
+        .unwrap();
+    let log_content = fs::read_to_string(logger.session_log_path()).unwrap();
+    assert!(log_content.contains("] [INFO] hello"));
+    assert_eq!(fs::read_to_string(art_path).unwrap(), "adb=offline\n");
+
+    let c1 = SessionLogger::create_with_label(&logs_dir, "2026-12-26_22-15-03").unwrap();
+    let c2 = SessionLogger::create_with_label(&logs_dir, "2026-12-26_22-15-03").unwrap();
+    assert_ne!(c1.session_dir(), c2.session_dir());
+    assert!(c2.session_dir().ends_with("2026-12-26_22-15-03-2"));
+
+    let prune_root = dir.join("prune");
+    for label in [
+        "2026-12-26_20-00-00",
+        "2026-12-26_21-00-00",
+        "2026-12-26_22-00-00",
+        "2026-12-26_23-00-00",
+    ] {
+        fs::create_dir_all(prune_root.join(label)).unwrap();
+    }
+    prune_old_log_dirs(&prune_root, 2);
+    let mut kept: Vec<String> = fs::read_dir(&prune_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    kept.sort();
+    assert_eq!(kept, vec!["2026-12-26_22-00-00", "2026-12-26_23-00-00"]);
+
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

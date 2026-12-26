@@ -28,6 +28,7 @@ pub struct AppPaths {
     pub overlay_path: PathBuf,
     pub lock_path: PathBuf,
     pub snapshot_meta_path: PathBuf,
+    pub logs_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -91,6 +92,7 @@ impl AppPaths {
         let overlay_path = instance_dir.join("userdata.qcow2");
         let lock_path = instance_dir.join("instance.lock");
         let snapshot_meta_path = instance_dir.join("snapshot.toml");
+        let logs_dir = data_root.join("logs");
 
         Ok(Self {
             data_root,
@@ -101,6 +103,7 @@ impl AppPaths {
             overlay_path,
             lock_path,
             snapshot_meta_path,
+            logs_dir,
         })
     }
 }

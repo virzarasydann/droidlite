@@ -9,9 +9,10 @@ use droidlite_adb::{
     apply_flutter_performance_tuning, apply_runtime_tuning, build_flutter_emulator_run_args,
     build_flutter_run_args, cleanup_stale_adb_endpoints, find_adb_binary_in,
     find_adb_binary_with_sdk, find_flutter_binary_in, setup_flutter_port_reverses,
-    wait_for_boot_completed, wait_for_boot_completed_while, wait_for_flutter_device,
-    wait_for_system_ui_ready, AdbClient,
-    AdbDeviceState, AdbError, CommandOutput, CommandRunner, RuntimeTuningOptions,
+    wait_for_boot_completed, wait_for_boot_completed_while,
+    wait_for_boot_completed_with_diagnostics, wait_for_flutter_device, wait_for_system_ui_ready,
+    collect_boot_diagnostics, probe_boot_progress, AdbClient, AdbDeviceState, AdbError,
+    BootDiagSnapshot, CommandOutput, CommandRunner, RuntimeTuningOptions,
 };
 
 struct MockCommandRunner {
@@ -231,6 +232,87 @@ fn wait_for_boot_completed_while_aborts_immediately_when_process_exits() {
     .unwrap_err();
     assert!(started.elapsed() < Duration::from_secs(1));
     assert!(matches!(err, AdbError::CommandFailed(ref msg) if msg.contains("exited early with code 1")));
+}
+
+#[test]
+fn list_devices_verbose_runs_adb_devices_minus_l() {
+    let runner = MockCommandRunner::new(vec![MockCommandRunner::ok(
+        "List of devices attached\nemulator-5554\toffline transport_id:1\n",
+    )]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let out = client.list_devices_verbose().unwrap();
+    assert!(out.contains("emulator-5554"));
+    let calls = client.runner().calls.borrow();
+    assert_eq!(calls[0].1, vec![OsString::from("devices"), OsString::from("-l")]);
+}
+
+#[test]
+fn wait_for_boot_completed_with_diagnostics_emits_periodic_progress_and_succeeds() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("0\n"), // poll 1: getprop sys.boot_completed
+        MockCommandRunner::ok("List of devices attached\nemulator-5554\toffline\n"), // diag: adb devices
+        MockCommandRunner::ok("1\n"), // poll 2: getprop sys.boot_completed
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let mut diags = Vec::new();
+    wait_for_boot_completed_with_diagnostics(
+        &client,
+        "emulator-5554",
+        Duration::from_secs(5),
+        Duration::from_millis(5),
+        Duration::from_millis(0),
+        || Ok(()),
+        |line| diags.push(line),
+    )
+    .unwrap();
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].contains("[DIAG "), "unexpected diag: {}", diags[0]);
+    assert!(diags[0].contains("adb=offline"), "unexpected diag: {}", diags[0]);
+
+    let probe_runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("List of devices attached\nemulator-5554\tdevice\n"),
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("stopped\n"),
+        MockCommandRunner::ok("running\n"),
+    ]);
+    let probe_client = AdbClient::new(PathBuf::from("adb"), probe_runner);
+    assert_eq!(
+        probe_boot_progress(&probe_client, "emulator-5554"),
+        "adb=device boot=0 anim=stopped sf=running"
+    );
+}
+
+#[test]
+fn collect_boot_diagnostics_captures_props_devices_and_highlights_key_logcat_errors() {
+    let runner = MockCommandRunner::new(vec![
+        MockCommandRunner::ok("List of devices attached\nemulator-5554\tdevice product:sdk\n"),
+        MockCommandRunner::ok("List of devices attached\nemulator-5554\tdevice\n"),
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("0\n"),
+        MockCommandRunner::ok("running\n"),
+        MockCommandRunner::ok("running\n"),
+        MockCommandRunner::ok("1\n"),
+        MockCommandRunner::ok("emulation\n"),
+        MockCommandRunner::ok(
+            "12-26 22:00:01.000  100  100 E BenignTag: minor noise\n\
+             12-26 22:00:02.000  200  200 E SurfaceFlinger: EGL init failed\n\
+             12-26 22:00:03.000  300  300 F libc: Fatal signal 11\n\
+             12-26 22:00:04.000  400  400 E OtherTag: another error\n",
+        ),
+    ]);
+    let client = AdbClient::new(PathBuf::from("adb"), runner);
+    let snap: BootDiagSnapshot = collect_boot_diagnostics(&client, "emulator-5554");
+    let report = snap.format_full_report();
+    assert!(report.contains("product:sdk"));
+    assert!(report.contains("sys.boot_completed=0"));
+    assert!(report.contains("init.svc.surfaceflinger=running"));
+    assert!(report.contains("ro.hardware.egl=emulation"));
+    assert!(report.contains("SurfaceFlinger: EGL init failed"));
+
+    let top = snap.highlight_error_lines(2);
+    assert_eq!(top.len(), 2);
+    assert!(top[0].contains("SurfaceFlinger"));
+    assert!(top[1].contains("Fatal signal 11"));
 }
 
 #[test]

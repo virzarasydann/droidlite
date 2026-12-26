@@ -1,6 +1,7 @@
 pub mod config;
 pub mod image;
 pub mod lock;
+pub mod logging;
 pub mod paths;
 pub mod preflight;
 pub mod snapshot;
@@ -13,6 +14,10 @@ pub use image::{
 };
 pub use lock::{
     acquire_lock, cleanup_stale_lock, release_lock, InstanceLock, PidChecker, SystemPidChecker,
+};
+pub use logging::{
+    format_datetime_folder, format_log_timestamp, local_datetime_now, prune_old_log_dirs,
+    LocalDateTime, SessionLogger,
 };
 pub use paths::{AppPaths, TargetOs};
 pub use preflight::{run_preflight, AccelKind, HostProbe, PreflightReport, SystemHostProbe};

@@ -9,8 +9,10 @@ pub use flutter::{
     wait_for_flutter_device,
 };
 pub use tuning::{
-    apply_flutter_performance_tuning, apply_runtime_tuning, wait_for_boot_completed,
-    wait_for_boot_completed_while, wait_for_system_ui_ready, RuntimeTuningOptions,
+    apply_flutter_performance_tuning, apply_runtime_tuning, collect_boot_diagnostics,
+    probe_boot_progress, wait_for_boot_completed, wait_for_boot_completed_while,
+    wait_for_boot_completed_with_diagnostics, wait_for_system_ui_ready, BootDiagSnapshot,
+    RuntimeTuningOptions,
 };
 
 use std::ffi::OsString;
@@ -215,6 +217,19 @@ impl<R: CommandRunner> AdbClient<R> {
             devices.push((dev_serial.to_string(), state));
         }
         Ok(devices)
+    }
+
+    pub fn list_devices_verbose(&self) -> Result<String, AdbError> {
+        let args = vec![OsString::from("devices"), OsString::from("-l")];
+        let out = self.runner.run(&self.adb_bin, &args)?;
+        if out.status_code != 0 {
+            return Err(AdbError::CommandFailed(format!(
+                "adb devices -l failed ({}): {}",
+                out.status_code,
+                out.stderr.trim()
+            )));
+        }
+        Ok(out.stdout)
     }
 
     pub fn device_state(&self, serial: &str) -> Result<AdbDeviceState, AdbError> {

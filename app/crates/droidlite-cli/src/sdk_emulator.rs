@@ -4,7 +4,99 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 
+use droidlite_core::GpuMode;
 use droidlite_vmm::{configure_command_for_guard, ProcessGuard};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdkGpuMode {
+    Host,
+    AngleIndirect,
+    SwiftShaderIndirect,
+    Auto,
+}
+
+impl SdkGpuMode {
+    pub fn as_flag(self) -> &'static str {
+        match self {
+            SdkGpuMode::Host => "host",
+            SdkGpuMode::AngleIndirect => "angle_indirect",
+            SdkGpuMode::SwiftShaderIndirect => "swiftshader_indirect",
+            SdkGpuMode::Auto => "auto",
+        }
+    }
+
+    pub fn from_env_or_gpu_mode(env_val: Option<&str>, gpu_mode: GpuMode) -> Self {
+        if let Some(raw) = env_val {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "host" => return SdkGpuMode::Host,
+                "angle" | "angle_indirect" => return SdkGpuMode::AngleIndirect,
+                "swiftshader" | "swiftshader_indirect" => return SdkGpuMode::SwiftShaderIndirect,
+                "auto" => return SdkGpuMode::Auto,
+                _ => {}
+            }
+        }
+        match gpu_mode {
+            GpuMode::Hardware3d => SdkGpuMode::Host,
+            GpuMode::Software2d => SdkGpuMode::SwiftShaderIndirect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdkResourcePlan {
+    pub ram_mb: u32,
+    pub vcpus: u32,
+    pub vm_heap_mb: u32,
+    pub low_ram_warning: bool,
+}
+
+pub fn compute_sdk_emulator_resources(
+    cfg_ram_mb: u32,
+    cfg_vcpus: u32,
+    host_free_ram_mb: u64,
+    host_logical_cpus: usize,
+) -> SdkResourcePlan {
+    let ram_mb = if cfg_ram_mb <= 1536 {
+        if host_free_ram_mb >= 3072 {
+            2048
+        } else if host_free_ram_mb >= 2048 {
+            1536
+        } else if host_free_ram_mb >= 1536 {
+            1280
+        } else {
+            1024
+        }
+    } else {
+        let max_fit = host_free_ram_mb.saturating_sub(512).min(4096) as u32;
+        cfg_ram_mb.min(max_fit.max(1024))
+    };
+    let low_ram_warning = ram_mb <= 1024;
+    let vm_heap_mb = if ram_mb >= 2048 {
+        384
+    } else if ram_mb >= 1280 {
+        256
+    } else {
+        192
+    };
+    let host_cap = host_logical_cpus.max(1) as u32;
+    let vcpus = if cfg_vcpus <= 2 {
+        if host_cap >= 6 {
+            4
+        } else if host_cap >= 4 {
+            3
+        } else {
+            cfg_vcpus.max(1).min(host_cap)
+        }
+    } else {
+        cfg_vcpus.min(host_cap).max(1)
+    };
+    SdkResourcePlan {
+        ram_mb,
+        vcpus,
+        vm_heap_mb,
+        low_ram_warning,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdkAvdSpec {
@@ -16,6 +108,8 @@ pub struct SdkAvdSpec {
     pub tag_id: String,
     pub ram_mb: u32,
     pub vcpus: u32,
+    pub vm_heap_mb: u32,
+    pub gpu_mode: SdkGpuMode,
     pub width: u32,
     pub height: u32,
     pub dpi: u32,
@@ -59,25 +153,33 @@ pub fn prepare_sdk_avd(spec: &SdkAvdSpec) -> Result<PathBuf, String> {
          hw.camera.front=none\n\
          hw.cpu.arch=x86_64\n\
          hw.cpu.ncore={cores}\n\
+         hw.gps=no\n\
          hw.gpu.enabled=yes\n\
-         hw.gpu.mode=auto\n\
+         hw.gpu.mode={gpu}\n\
          hw.keyboard=yes\n\
          hw.lcd.density={dpi}\n\
          hw.lcd.height={height}\n\
          hw.lcd.width={width}\n\
          hw.ramSize={ram}\n\
          hw.sdCard=no\n\
+         hw.sensors.magnetic_field=no\n\
+         hw.sensors.orientation=no\n\
+         hw.sensors.proximity=no\n\
+         hw.sensors.temperature=no\n\
          image.sysdir.1={sysdir}\n\
          tag.display={tag}\n\
-         tag.id={tag}\n",
+         tag.id={tag}\n\
+         vm.heapSize={vm_heap}\n",
         name = spec.avd_name,
         cores = spec.vcpus.max(1),
+        gpu = spec.gpu_mode.as_flag(),
         dpi = spec.dpi,
         height = spec.height,
         width = spec.width,
         ram = spec.ram_mb,
         sysdir = sysdir,
         tag = spec.tag_id,
+        vm_heap = spec.vm_heap_mb,
     );
     fs::write(&cfg_path, cfg_body)
         .map_err(|e| format!("Failed writing {}: {e}", cfg_path.display()))?;
@@ -91,9 +193,17 @@ pub fn build_sdk_emulator_args(spec: &SdkAvdSpec) -> Vec<String> {
         "-no-window".to_string(),
         "-no-boot-anim".to_string(),
         "-no-audio".to_string(),
+        "-no-snapshot-load".to_string(),
         "-no-snapshot-save".to_string(),
+        "-no-metrics".to_string(),
+        "-camera-back".to_string(),
+        "none".to_string(),
+        "-camera-front".to_string(),
+        "none".to_string(),
+        "-feature".to_string(),
+        "-Vulkan".to_string(),
         "-gpu".to_string(),
-        "auto".to_string(),
+        spec.gpu_mode.as_flag().to_string(),
         "-memory".to_string(),
         spec.ram_mb.to_string(),
         "-cores".to_string(),

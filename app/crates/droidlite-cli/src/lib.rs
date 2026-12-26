@@ -4,7 +4,8 @@ pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
 pub use sdk_emulator::{
-    build_sdk_emulator_args, prepare_sdk_avd, SdkAvdSpec, SdkEmulatorProcess,
+    build_sdk_emulator_args, compute_sdk_emulator_resources, prepare_sdk_avd, SdkAvdSpec,
+    SdkEmulatorProcess, SdkGpuMode, SdkResourcePlan,
 };
 pub use setup::{
     build_linux_kvm_enable_script, detect_sdk_image_info, diagnose_linux_kvm, discover_sdk_roots,
@@ -1196,12 +1197,7 @@ fn try_connect_or_boot_vm(
             return;
         }
 
-        // Auto-fit guest RAM on laptops with tight free physical memory to avoid thrashing and ANRs.
         let free_ram = probe.free_ram_mb();
-        if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
-            cfg.ram_mb = 1024;
-            push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
-        }
 
         // Prefer Android SDK's official headless `emulator.exe -no-window` when booting an
         // Android SDK system-image (avoids Qt5*AndroidEmu.dll / glib-2-vs11.dll popups completely).
@@ -1209,6 +1205,30 @@ fn try_connect_or_boot_vm(
         if let (Some(img_info), Some((_, emu_bin))) =
             (detect_sdk_image_info(&img_path, &sdk_roots), sdk_emulator)
         {
+            let host_cpus = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(2);
+            let plan = compute_sdk_emulator_resources(cfg.ram_mb, cfg.vcpus, free_ram, host_cpus);
+            let sdk_gpu = SdkGpuMode::from_env_or_gpu_mode(
+                std::env::var("DROIDLITE_SDK_GPU").ok().as_deref(),
+                cfg.gpu_mode,
+            );
+            push_phase_log(
+                &status_arc,
+                &format!(
+                    "[INFO] SDK RESOURCES: {} MB RAM, {} vCPU, {} MB HEAP, GPU={}",
+                    plan.ram_mb,
+                    plan.vcpus,
+                    plan.vm_heap_mb,
+                    sdk_gpu.as_flag()
+                ),
+            );
+            if plan.low_ram_warning {
+                push_phase_log(
+                    &status_arc,
+                    "[WARN] VERY LOW HOST RAM - SYSTEM UI MAY LAG",
+                );
+            }
             let avd_spec = SdkAvdSpec {
                 avd_name: format!("droidlite_{}", cfg.name),
                 sdk_root: img_info.sdk_root,
@@ -1216,8 +1236,10 @@ fn try_connect_or_boot_vm(
                 api_target: img_info.api_target,
                 sysdir_rel: img_info.sysdir_rel,
                 tag_id: img_info.tag_id,
-                ram_mb: cfg.ram_mb,
-                vcpus: cfg.vcpus,
+                ram_mb: plan.ram_mb,
+                vcpus: plan.vcpus,
+                vm_heap_mb: plan.vm_heap_mb,
+                gpu_mode: sdk_gpu,
                 width: cfg.display.width,
                 height: cfg.display.height,
                 dpi: cfg.display.dpi,
@@ -1228,10 +1250,10 @@ fn try_connect_or_boot_vm(
                     step: 5,
                     total: 5,
                     progress_pct: Some(25),
-                    current_action: format!("Booting SDK emulator ({} MB RAM)...", cfg.ram_mb),
+                    current_action: format!("Booting SDK emulator ({} MB RAM)...", plan.ram_mb),
                     download_target: None,
                 };
-                st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+                st.vm_state_label = format!("Booting Android ({} MB RAM)...", plan.ram_mb);
                 st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
             }
             let st_log = Arc::clone(&status_arc);
@@ -1281,6 +1303,11 @@ fn try_connect_or_boot_vm(
                 }
             }
         } else if upstream_qemu.is_some() {
+            // Auto-fit guest RAM on laptops with tight free physical memory for non-SDK QEMU.
+            if free_ram < cfg.ram_mb as u64 + 512 && cfg.ram_mb > 1024 {
+                cfg.ram_mb = 1024;
+                push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
+            }
             if let Ok(mut st) = status_arc.lock() {
                 st.setup_phase = SetupPhase::Running {
                     step: 5,

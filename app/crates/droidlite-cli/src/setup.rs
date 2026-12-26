@@ -6,7 +6,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use droidlite_core::{
-    create_qcow2_overlay, AppPaths, HostProbe, InstanceConfig, OsOverlayRunner, SystemHostProbe,
+    create_qcow2_overlay, AppPaths, CustomOverlayRunner, HostProbe, InstanceConfig,
+    SystemHostProbe,
 };
 use droidlite_display::find_scrcpy_server_jar;
 
@@ -431,7 +432,97 @@ fn find_x86_64_img_in_api(api_dir: &Path) -> Option<PathBuf> {
     best
 }
 
-pub fn find_qemu_binary_in(data_root: &Path, sdk_roots: &[PathBuf]) -> Option<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SdkImageInfo {
+    pub sdk_root: PathBuf,
+    pub api_target: String,
+    pub sysdir_rel: String,
+    pub tag_id: String,
+}
+
+pub fn is_android_sdk_internal_qemu(path: &Path) -> bool {
+    let norm = path.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    norm.contains("emulator/qemu/")
+}
+
+pub fn find_sdk_emulator_binary(sdk_roots: &[PathBuf]) -> Option<(PathBuf, PathBuf)> {
+    let bin = if cfg!(target_os = "windows") {
+        "emulator.exe"
+    } else {
+        "emulator"
+    };
+    for sdk in sdk_roots {
+        let candidate = sdk.join("emulator").join(bin);
+        if candidate.is_file() {
+            return Some((sdk.clone(), candidate));
+        }
+    }
+    None
+}
+
+pub fn find_qemu_img_binary(data_root: &Path, sdk_roots: &[PathBuf]) -> Option<PathBuf> {
+    let name = if cfg!(target_os = "windows") {
+        "qemu-img.exe"
+    } else {
+        "qemu-img"
+    };
+    if let Some(qemu) = find_qemu_binary_in(data_root, sdk_roots) {
+        if let Some(parent) = qemu.parent() {
+            let sibling = parent.join(name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Some(p) = crate::which_in_path_pub(name) {
+        if !is_android_sdk_internal_qemu(&p) {
+            return Some(p);
+        }
+    }
+    if cfg!(target_os = "windows") {
+        for win_path in [
+            r"C:\Program Files\qemu\qemu-img.exe",
+            r"C:\Program Files (x86)\qemu\qemu-img.exe",
+        ] {
+            let p = PathBuf::from(win_path);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn detect_sdk_image_info(image_path: &Path, sdk_roots: &[PathBuf]) -> Option<SdkImageInfo> {
+    let norm_img = image_path.to_string_lossy().replace('\\', "/");
+    for sdk in sdk_roots {
+        let norm_sdk = sdk.to_string_lossy().replace('\\', "/");
+        let prefix = if norm_sdk.ends_with('/') {
+            norm_sdk
+        } else {
+            format!("{norm_sdk}/")
+        };
+        if let Some(rel) = norm_img.strip_prefix(&prefix) {
+            let parts: Vec<&str> = rel.split('/').collect();
+            // Expected: system-images/<api>/<tag>/<abi>/system.img
+            if parts.len() >= 5 && parts[0].eq_ignore_ascii_case("system-images") {
+                let api_target = parts[1].to_string();
+                let tag_id = parts[2].to_string();
+                let abi = parts[3];
+                let sysdir_rel = format!("system-images/{api_target}/{tag_id}/{abi}/");
+                return Some(SdkImageInfo {
+                    sdk_root: sdk.clone(),
+                    api_target,
+                    sysdir_rel,
+                    tag_id,
+                });
+            }
+        }
+    }
+    None
+}
+
+pub fn find_qemu_binary_in(data_root: &Path, _sdk_roots: &[PathBuf]) -> Option<PathBuf> {
     let qemu_name = if cfg!(target_os = "windows") {
         "qemu-system-x86_64.exe"
     } else {
@@ -440,7 +531,7 @@ pub fn find_qemu_binary_in(data_root: &Path, sdk_roots: &[PathBuf]) -> Option<Pa
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(qemu_name);
-            if candidate.is_file() {
+            if candidate.is_file() && !is_android_sdk_internal_qemu(&candidate) {
                 return Some(candidate);
             }
         }
@@ -452,31 +543,18 @@ pub fn find_qemu_binary_in(data_root: &Path, sdk_roots: &[PathBuf]) -> Option<Pa
                 dir.join("qemu").join(qemu_name),
                 dir.join("tools").join("qemu").join(qemu_name),
             ] {
-                if candidate.is_file() {
+                if candidate.is_file() && !is_android_sdk_internal_qemu(&candidate) {
                     return Some(candidate);
                 }
             }
         }
     }
     let data_candidate = data_root.join("tools").join("qemu").join(qemu_name);
-    if data_candidate.is_file() {
+    if data_candidate.is_file() && !is_android_sdk_internal_qemu(&data_candidate) {
         return Some(data_candidate);
     }
-    for sdk in sdk_roots {
-        let platform_dir = if cfg!(target_os = "windows") {
-            "windows-x86_64"
-        } else {
-            "linux-x86_64"
-        };
-        let sdk_qemu = sdk
-            .join("emulator")
-            .join("qemu")
-            .join(platform_dir)
-            .join(qemu_name);
-        if sdk_qemu.is_file() {
-            return Some(sdk_qemu);
-        }
-    }
+    // NEVER return Android SDK's internal emulator/qemu/qemu-system-x86_64.exe:
+    // it requires Qt5GuiAndroidEmu.dll / glib-2-vs11.dll and must be launched via emulator.exe.
     if cfg!(target_os = "windows") {
         for win_path in [
             r"C:\Program Files\qemu\qemu-system-x86_64.exe",
@@ -584,10 +662,14 @@ pub fn run_auto_setup(
         notes.push("scrcpy-server.jar already available".to_string());
     }
 
-    // 3) Locate QEMU (and stream live winget installer output on Windows if absent).
-    on_progress("[3/5] CHECKING QEMU ENGINE...");
+    // 3) Locate VM engine (prefer Android SDK headless emulator for SDK images, or upstream QEMU).
+    on_progress("[3/5] CHECKING VM ENGINE...");
+    let sdk_emulator = find_sdk_emulator_binary(&sdk_roots);
     let mut qemu_path = find_qemu_binary_in(&paths.data_root, &sdk_roots);
-    if qemu_path.is_none() && cfg!(target_os = "windows") {
+    if let Some((_, ref emu_bin)) = sdk_emulator {
+        on_progress(&format!("[OK] SDK EMULATOR READY: {}", emu_bin.display()));
+        notes.push(format!("Android SDK headless emulator ready: {}", emu_bin.display()));
+    } else if qemu_path.is_none() && cfg!(target_os = "windows") {
         on_progress(r"[TO] C:\Program Files\qemu (WINGET)");
         on_progress("[RUN] INSTALLING QEMU VIA WINGET (WAIT)...");
         match run_command_streaming(
@@ -703,10 +785,24 @@ pub fn run_auto_setup(
         let _ = cfg.save(&paths.config_path);
     }
     if let Some(ref img) = image_path {
-        if !paths.overlay_path.exists() {
-            if create_qcow2_overlay(&OsOverlayRunner, img, &paths.overlay_path, 4).is_ok() {
-                on_progress("[OK] USERDATA.QCOW2 OVERLAY CREATED");
-                notes.push("Created userdata.qcow2 (4 GB sparse)".to_string());
+        if detect_sdk_image_info(img, &sdk_roots).is_some() && sdk_emulator.is_some() {
+            on_progress("[OK] SDK AVD STORAGE MANAGED AUTOMATICALLY");
+            notes.push("Using Android SDK headless emulator AVD storage".to_string());
+        } else if !paths.overlay_path.exists() {
+            if let Some(qemu_img) = find_qemu_img_binary(&paths.data_root, &sdk_roots) {
+                if create_qcow2_overlay(
+                    &CustomOverlayRunner(qemu_img),
+                    img,
+                    &paths.overlay_path,
+                    4,
+                )
+                .is_ok()
+                {
+                    on_progress("[OK] USERDATA.QCOW2 OVERLAY CREATED");
+                    notes.push("Created userdata.qcow2 (4 GB sparse)".to_string());
+                } else {
+                    on_progress("[WARN] OVERLAY CREATION FAILED");
+                }
             } else {
                 on_progress("[WARN] OVERLAY CREATION SKIPPED (NO QEMU-IMG)");
             }

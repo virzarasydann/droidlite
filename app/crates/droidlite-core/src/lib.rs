@@ -8,8 +8,8 @@ pub mod updater;
 
 pub use config::{DisplaySpec, GpuMode, InstanceConfig};
 pub use image::{
-    create_qcow2_overlay, reset_overlay, verify_sha256, ImageFileEntry, ImageManifest,
-    OsOverlayRunner, OverlayRunner,
+    create_qcow2_overlay, reset_overlay, verify_sha256, CustomOverlayRunner, ImageFileEntry,
+    ImageManifest, OsOverlayRunner, OverlayRunner,
 };
 pub use lock::{
     acquire_lock, cleanup_stale_lock, release_lock, InstanceLock, PidChecker, SystemPidChecker,

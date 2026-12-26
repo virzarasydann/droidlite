@@ -102,6 +102,18 @@ impl VmBackend for QemuHeadlessBackend {
         }
         let args = build_qemu_args(spec)?;
         let mut cmd = Command::new(&spec.qemu_bin);
+        if let Some(parent) = spec.qemu_bin.parent() {
+            if parent.is_dir() {
+                cmd.current_dir(parent);
+                let mut paths = vec![parent.to_path_buf()];
+                if let Some(existing) = std::env::var_os("PATH") {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                if let Ok(joined) = std::env::join_paths(paths) {
+                    cmd.env("PATH", joined);
+                }
+            }
+        }
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

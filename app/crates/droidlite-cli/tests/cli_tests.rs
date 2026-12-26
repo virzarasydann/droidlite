@@ -8,8 +8,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use droidlite_adb::{AdbClient, AdbError, CommandOutput, CommandRunner};
 use droidlite_cli::{
-    build_linux_kvm_enable_script, diagnose_linux_kvm, find_base_image_in,
-    parse_percent_from_line, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
+    build_linux_kvm_enable_script, build_sdk_emulator_args, detect_sdk_image_info,
+    diagnose_linux_kvm, find_base_image_in, find_qemu_binary_in, is_android_sdk_internal_qemu,
+    parse_percent_from_line, prepare_sdk_avd, sanitize_stream_line, AccelDiagnosis, DroidLiteApp,
+    SdkAvdSpec,
 };
 use droidlite_core::{
     AppPaths, CoreError, GpuMode, HostProbe, InstanceConfig, OverlayRunner, PidChecker, TargetOs,
@@ -453,4 +455,72 @@ fn build_linux_kvm_enable_script_validates_inputs_and_builds_safe_script() {
     assert!(ok.contains("usermod -aG kvm virza"));
     assert!(build_linux_kvm_enable_script("bad_mod", "virza").is_err());
     assert!(build_linux_kvm_enable_script("kvm_intel", "bad;user").is_err());
+}
+
+#[test]
+fn find_qemu_binary_in_ignores_android_sdk_internal_qt_qemu() {
+    let (root, paths) = unique_paths("ignore-sdk-qemu");
+    let sdk = root.join("AndroidSdk");
+    let bin = if cfg!(target_os = "windows") {
+        "qemu-system-x86_64.exe"
+    } else {
+        "qemu-system-x86_64"
+    };
+    let plat = if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let internal = sdk.join("emulator").join("qemu").join(plat).join(bin);
+    fs::create_dir_all(internal.parent().unwrap()).unwrap();
+    fs::write(&internal, b"").unwrap();
+
+    assert!(is_android_sdk_internal_qemu(&internal));
+    if let Some(found) = find_qemu_binary_in(&paths.data_root, &[sdk]) {
+        assert!(!is_android_sdk_internal_qemu(&found));
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn prepare_sdk_avd_and_args_generate_headless_flutter_avd() {
+    let (root, _paths) = unique_paths("sdk-avd");
+    let sdk = root.join("AndroidSdk");
+    let img = sdk
+        .join("system-images")
+        .join("android-33")
+        .join("default")
+        .join("x86_64")
+        .join("system.img");
+    fs::create_dir_all(img.parent().unwrap()).unwrap();
+    fs::write(&img, b"img").unwrap();
+
+    let info = detect_sdk_image_info(&img, &[sdk.clone()]).unwrap();
+    assert_eq!(info.api_target, "android-33");
+    assert_eq!(info.sysdir_rel, "system-images/android-33/default/x86_64/");
+
+    let spec = SdkAvdSpec {
+        avd_name: "droidlite_default".to_string(),
+        sdk_root: sdk,
+        avd_home: root.join("avd"),
+        api_target: info.api_target,
+        sysdir_rel: info.sysdir_rel,
+        tag_id: info.tag_id,
+        ram_mb: 1536,
+        vcpus: 2,
+        width: 720,
+        height: 1280,
+        dpi: 320,
+        console_port: 5554,
+    };
+    let avd_dir = prepare_sdk_avd(&spec).unwrap();
+    let cfg = fs::read_to_string(avd_dir.join("config.ini")).unwrap();
+    assert!(cfg.contains("PlayStore.enabled=false"));
+    assert!(cfg.contains("image.sysdir.1=system-images/android-33/default/x86_64/"));
+
+    let args = build_sdk_emulator_args(&spec);
+    assert!(args.contains(&"-no-window".to_string()));
+    assert!(args.contains(&"-no-boot-anim".to_string()));
+    assert!(args.contains(&"-port".to_string()));
+    let _ = fs::remove_dir_all(&root);
 }

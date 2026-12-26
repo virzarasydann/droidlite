@@ -1,11 +1,17 @@
 pub mod orchestrator;
+pub mod sdk_emulator;
 pub mod setup;
 
 pub use orchestrator::{DoctorCheck, DroidLiteApp};
+pub use sdk_emulator::{
+    build_sdk_emulator_args, prepare_sdk_avd, SdkAvdSpec, SdkEmulatorProcess,
+};
 pub use setup::{
-    build_linux_kvm_enable_script, diagnose_linux_kvm, discover_sdk_roots, find_base_image,
-    find_base_image_in, find_qemu_binary_in, parse_percent_from_line, run_auto_setup,
-    sanitize_stream_line, try_enable_hardware_accel, AccelDiagnosis, SetupSummary,
+    build_linux_kvm_enable_script, detect_sdk_image_info, diagnose_linux_kvm, discover_sdk_roots,
+    find_base_image, find_base_image_in, find_qemu_binary_in, find_qemu_img_binary,
+    find_sdk_emulator_binary, is_android_sdk_internal_qemu, parse_percent_from_line,
+    run_auto_setup, sanitize_stream_line, try_enable_hardware_accel, AccelDiagnosis, SdkImageInfo,
+    SetupSummary,
 };
 
 use std::path::{Path, PathBuf};
@@ -154,7 +160,10 @@ fn build_status_info(paths: &AppPaths, cfg: &InstanceConfig, probe: &SystemHostP
         TargetOs::Linux => if accel_ready { "KVM ready" } else { "KVM missing" },
         TargetOs::Windows => if accel_ready { "WHPX ready" } else { "WHPX missing" },
     };
-    let qemu_ready = find_qemu_binary(&paths.data_root).is_some();
+    let sdk_roots = discover_sdk_roots();
+    let has_upstream_qemu = find_qemu_binary(&paths.data_root).is_some();
+    let has_sdk_emu = find_sdk_emulator_binary(&sdk_roots).is_some();
+    let qemu_ready = has_upstream_qemu || has_sdk_emu;
     let image_ready = find_base_image(paths).is_some();
     let adb_path = find_adb_binary(None).ok();
     let adb_ready = adb_path.is_some();
@@ -295,6 +304,8 @@ pub fn run_from_env() -> i32 {
 
             let auto_app: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>> =
                 Arc::new(Mutex::new(None));
+            let sdk_emu_holder: Arc<Mutex<Option<SdkEmulatorProcess>>> =
+                Arc::new(Mutex::new(None));
             let setup_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let mut active_stream: Option<Arc<ScrcpyStreamHandle>> = None;
             let _scrcpy_proc_holder: Arc<Mutex<Option<ScrcpyServerProcess>>> =
@@ -349,12 +360,14 @@ pub fn run_from_env() -> i32 {
                     )));
                 }
                 let busy_bg = Arc::clone(&setup_busy);
+                let emu_bg = Arc::clone(&sdk_emu_holder);
                 std::thread::spawn(move || {
                     try_connect_or_boot_vm(
                         paths_bg,
                         cfg_bg,
                         status_bg,
                         app_bg,
+                        emu_bg,
                         scrcpy_bg,
                         busy_bg,
                         false,
@@ -395,6 +408,7 @@ pub fn run_from_env() -> i32 {
             let cfg_setup = cfg.clone();
             let status_setup = Arc::clone(&live_status);
             let app_setup = Arc::clone(&auto_app);
+            let emu_setup = Arc::clone(&sdk_emu_holder);
             let scrcpy_setup = Arc::clone(&_scrcpy_proc_holder);
             let busy_setup = Arc::clone(&setup_busy);
             let viewer_res = run_viewer_with_options(
@@ -413,10 +427,11 @@ pub fn run_from_env() -> i32 {
                         let c = cfg_setup.clone();
                         let st = Arc::clone(&status_setup);
                         let ap = Arc::clone(&app_setup);
+                        let em = Arc::clone(&emu_setup);
                         let sc = Arc::clone(&scrcpy_setup);
                         let bs = Arc::clone(&busy_setup);
                         std::thread::spawn(move || {
-                            try_connect_or_boot_vm(p, c, st, ap, sc, bs, true);
+                            try_connect_or_boot_vm(p, c, st, ap, em, sc, bs, true);
                         });
                     }
                     ViewerEvent::EnableAccelOnly => {
@@ -459,6 +474,11 @@ pub fn run_from_env() -> i32 {
                     _ => {}
                 }),
             );
+            if let Ok(mut slot) = sdk_emu_holder.lock() {
+                if let Some(mut emu) = slot.take() {
+                    emu.stop();
+                }
+            }
             if let Ok(mut slot) = auto_app.lock() {
                 if let Some(mut instance) = slot.take() {
                     let _ = instance.stop(&paths, None);
@@ -974,6 +994,7 @@ fn try_connect_or_boot_vm(
     mut cfg: InstanceConfig,
     status_arc: Arc<Mutex<ViewerStatusInfo>>,
     app_arc: Arc<Mutex<Option<DroidLiteApp<QemuHeadlessBackend, OsCommandRunner, SystemHostProbe>>>>,
+    sdk_emu_arc: Arc<Mutex<Option<SdkEmulatorProcess>>>,
     scrcpy_arc: Arc<Mutex<Option<ScrcpyServerProcess>>>,
     busy_flag: Arc<std::sync::atomic::AtomicBool>,
     run_setup_first: bool,
@@ -1062,14 +1083,18 @@ fn try_connect_or_boot_vm(
 
     if connected_serial.is_none() {
         let probe = SystemHostProbe;
-        let has_qemu = find_qemu_binary(&paths.data_root).is_some();
-        let has_img = find_base_image(&paths).is_some();
+        let sdk_roots = discover_sdk_roots();
+        let upstream_qemu = find_qemu_binary(&paths.data_root);
+        let sdk_emulator = find_sdk_emulator_binary(&sdk_roots);
+        let base_img = find_base_image(&paths);
+        let has_engine = upstream_qemu.is_some() || sdk_emulator.is_some();
+        let has_img = base_img.is_some();
         let has_accel = match probe.target_os() {
             TargetOs::Linux => probe.has_kvm(),
             TargetOs::Windows => probe.has_whpx(),
         };
-        if !has_qemu || !has_img || !has_accel {
-            let (state_lbl, next_step) = match (has_accel, has_qemu, has_img) {
+        if !has_engine || !has_img || !has_accel {
+            let (state_lbl, next_step) = match (has_accel, has_engine, has_img) {
                 (false, _, _) => {
                     let specific = specific_accel_next_step();
                     (specific, specific)
@@ -1078,7 +1103,7 @@ fn try_connect_or_boot_vm(
                     "Need QEMU + Android image",
                     "Install QEMU + Android 13 image",
                 ),
-                (_, false, true) => ("Need QEMU binary", "Install QEMU then retry"),
+                (_, false, true) => ("Need QEMU / SDK emulator", "Install QEMU or SDK Emulator"),
                 (_, true, false) => (
                     "Need Android 13 image",
                     "Install Android 13 x86_64 image",
@@ -1086,7 +1111,7 @@ fn try_connect_or_boot_vm(
                 _ => ("VM stopped", "Click Start Android VM"),
             };
             if let Ok(mut st) = status_arc.lock() {
-                st.qemu_ready = has_qemu;
+                st.qemu_ready = has_engine;
                 st.image_ready = has_img;
                 st.accel_ready = has_accel;
                 st.vm_state_label = state_lbl.to_string();
@@ -1116,38 +1141,127 @@ fn try_connect_or_boot_vm(
             push_phase_log(&status_arc, "[INFO] AUTO-FIT RAM TO 1024 MB");
         }
 
-        if let Ok(mut st) = status_arc.lock() {
-            st.setup_phase = SetupPhase::Running {
-                step: 5,
-                total: 5,
-                progress_pct: None,
-                current_action: format!("Booting Android VM ({} MB RAM)...", cfg.ram_mb),
-                download_target: None,
+        // Prefer Android SDK's official headless `emulator.exe -no-window` when booting an
+        // Android SDK system-image (avoids Qt5*AndroidEmu.dll / glib-2-vs11.dll popups completely).
+        let img_path = base_img.unwrap();
+        if let (Some(img_info), Some((_, emu_bin))) =
+            (detect_sdk_image_info(&img_path, &sdk_roots), sdk_emulator)
+        {
+            let avd_spec = SdkAvdSpec {
+                avd_name: format!("droidlite_{}", cfg.name),
+                sdk_root: img_info.sdk_root,
+                avd_home: paths.data_root.join("avd"),
+                api_target: img_info.api_target,
+                sysdir_rel: img_info.sysdir_rel,
+                tag_id: img_info.tag_id,
+                ram_mb: cfg.ram_mb,
+                vcpus: cfg.vcpus,
+                width: cfg.display.width,
+                height: cfg.display.height,
+                dpi: cfg.display.dpi,
+                console_port: 5554,
             };
-            st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
-            st.push_log(format!("[RUN] BOOTING ANDROID VM ({} MB RAM)...", cfg.ram_mb));
-        }
-        let mut instance = make_real_app_for(&paths);
-        match instance.start(&paths, &cfg, false, false, false) {
-            Ok(()) => {
-                push_phase_log(&status_arc, "[OK] ANDROID VM BOOTED");
-                let _ = instance.prepare_flutter_session(&cfg, &[]);
-                connected_serial = Some(serial.clone());
-                if let Ok(mut slot) = app_arc.lock() {
-                    *slot = Some(instance);
+            if let Ok(mut st) = status_arc.lock() {
+                st.setup_phase = SetupPhase::Running {
+                    step: 5,
+                    total: 5,
+                    progress_pct: Some(25),
+                    current_action: format!("Booting SDK emulator ({} MB RAM)...", cfg.ram_mb),
+                    download_target: None,
+                };
+                st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+                st.push_log("[RUN] LAUNCHING HEADLESS ANDROID EMULATOR...");
+            }
+            let st_log = Arc::clone(&status_arc);
+            match SdkEmulatorProcess::spawn(&emu_bin, &avd_spec, move |line| {
+                if let Ok(mut st) = st_log.lock() {
+                    st.push_log(line);
+                }
+            }) {
+                Ok(emu) => {
+                    let emu_serial = emu.serial();
+                    if let Ok(mut slot) = sdk_emu_arc.lock() {
+                        *slot = Some(emu);
+                    }
+                    push_phase_log(&status_arc, &format!("[WAIT] BOOTING {emu_serial}..."));
+                    match droidlite_adb::wait_for_boot_completed(
+                        &adb,
+                        &emu_serial,
+                        std::time::Duration::from_secs(90),
+                        std::time::Duration::from_secs(1),
+                    ) {
+                        Ok(()) => {
+                            let _ = droidlite_adb::apply_flutter_performance_tuning(
+                                &adb,
+                                &emu_serial,
+                            );
+                            connected_serial = Some(emu_serial);
+                        }
+                        Err(e) => {
+                            if let Ok(mut st) = status_arc.lock() {
+                                st.push_log(format!("[ERR] BOOT TIMEOUT: {e}"));
+                                st.setup_phase = SetupPhase::ActionRequired {
+                                    next_step: "Check emulator log & retry".to_string(),
+                                };
+                            }
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.push_log(format!("[ERR] EMULATOR START FAILED: {e}"));
+                        st.setup_phase = SetupPhase::ActionRequired {
+                            next_step: "Check Android SDK emulator".to_string(),
+                        };
+                    }
+                    return;
                 }
             }
-            Err(e) => {
-                if let Ok(mut st) = status_arc.lock() {
-                    st.push_log(format!("[ERR] BOOT FAILED: {e}"));
-                    st.push_log("[NEXT] CHECK RAM / WHPX & RETRY");
-                    st.vm_state_label = format!("Boot err: {e}");
-                    st.setup_phase = SetupPhase::ActionRequired {
-                        next_step: "Check RAM / WHPX & retry".to_string(),
-                    };
-                }
-                return;
+        } else if upstream_qemu.is_some() {
+            if let Ok(mut st) = status_arc.lock() {
+                st.setup_phase = SetupPhase::Running {
+                    step: 5,
+                    total: 5,
+                    progress_pct: None,
+                    current_action: format!("Booting Android VM ({} MB RAM)...", cfg.ram_mb),
+                    download_target: None,
+                };
+                st.vm_state_label = format!("Booting Android ({} MB RAM)...", cfg.ram_mb);
+                st.push_log(format!("[RUN] BOOTING ANDROID VM ({} MB RAM)...", cfg.ram_mb));
             }
+            let mut instance = make_real_app_for(&paths);
+            match instance.start(&paths, &cfg, false, false, false) {
+                Ok(()) => {
+                    push_phase_log(&status_arc, "[OK] ANDROID VM BOOTED");
+                    let _ = instance.prepare_flutter_session(&cfg, &[]);
+                    connected_serial = Some(serial.clone());
+                    if let Ok(mut slot) = app_arc.lock() {
+                        *slot = Some(instance);
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut st) = status_arc.lock() {
+                        st.push_log(format!("[ERR] BOOT FAILED: {e}"));
+                        st.push_log("[NEXT] CHECK RAM / WHPX & RETRY");
+                        st.vm_state_label = format!("Boot err: {e}");
+                        st.setup_phase = SetupPhase::ActionRequired {
+                            next_step: "Check RAM / WHPX & retry".to_string(),
+                        };
+                    }
+                    return;
+                }
+            }
+        } else {
+            if let Ok(mut st) = status_arc.lock() {
+                let msg = "Install upstream QEMU or SDK Emulator";
+                st.push_log("[ERR] NO COMPATIBLE VM ENGINE");
+                st.push_log(format!("[NEXT] {msg}"));
+                st.setup_phase = SetupPhase::ActionRequired {
+                    next_step: msg.to_string(),
+                };
+            }
+            return;
         }
     }
 

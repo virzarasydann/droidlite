@@ -64,20 +64,33 @@ pub struct OsOverlayRunner;
 
 impl OverlayRunner for OsOverlayRunner {
     fn run_qemu_img(&self, args: &[String]) -> Result<(), CoreError> {
-        let output = Command::new("qemu-img")
-            .args(args)
-            .output()
-            .map_err(|e| CoreError::OverlayFailed(format!("Failed to spawn qemu-img: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(CoreError::OverlayFailed(format!(
-                "qemu-img exited with {}: {}",
-                output.status,
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        run_qemu_img_at(Path::new("qemu-img"), args)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct CustomOverlayRunner(pub std::path::PathBuf);
+
+impl OverlayRunner for CustomOverlayRunner {
+    fn run_qemu_img(&self, args: &[String]) -> Result<(), CoreError> {
+        run_qemu_img_at(&self.0, args)
+    }
+}
+
+fn run_qemu_img_at(bin: &Path, args: &[String]) -> Result<(), CoreError> {
+    let output = Command::new(bin)
+        .args(args)
+        .output()
+        .map_err(|e| CoreError::OverlayFailed(format!("Failed to spawn {}: {e}", bin.display())))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CoreError::OverlayFailed(format!(
+            "qemu-img exited with {}: {}",
+            output.status,
+            stderr.trim()
+        )));
+    }
+    Ok(())
 }
 
 pub fn create_qcow2_overlay<R: OverlayRunner>(

@@ -417,6 +417,16 @@ pub fn map_pointer_to_guest(
     Some((gx, gy))
 }
 
+pub fn should_redraw_frame(
+    capture_mode: bool,
+    dirty: bool,
+    has_new_video_frame: bool,
+    has_live_frame: bool,
+    is_setup_running: bool,
+) -> bool {
+    capture_mode || dirty || has_new_video_frame || (!has_live_frame && is_setup_running)
+}
+
 pub fn run_viewer(
     cfg: DisplayConfig,
     decoder: DecoderChain,
@@ -479,6 +489,17 @@ pub fn run_viewer_with_options(
     let mut frame_idx: u64 = 0;
     let mut current_live_frame: Option<VideoFrame> = None;
     let mut last_frame_seq: u64 = 0;
+    let mut dirty = true;
+    let mut last_stream_state = StreamState::Standby;
+    let mut last_update_note = UpdateNotification::None;
+    let mut last_status_sig: (bool, String, String, usize, Option<String>, SetupPhase) = (
+        false,
+        String::new(),
+        String::new(),
+        0,
+        None,
+        SetupPhase::Idle,
+    );
     let first_err: Arc<Mutex<Option<DisplayError>>> = Arc::new(Mutex::new(None));
     let first_err_cb = Arc::clone(&first_err);
     let screenshot_path = options.screenshot_path.clone();
@@ -506,6 +527,7 @@ pub fn run_viewer_with_options(
             WindowEvent::Resized(new_size) => {
                 renderer.resize(new_size.width, new_size.height);
                 canvas.resize(new_size.width, new_size.height);
+                dirty = true;
                 window.request_redraw();
             }
             WindowEvent::ModifiersChanged(new_mods) => {
@@ -515,7 +537,11 @@ pub fn run_viewer_with_options(
                 cursor_pos = (position.x as f32, position.y as f32);
                 let size = window.inner_size();
                 let win_size = (size.width, size.height);
-                hovered_btn = hit_test_toolbar(cursor_pos, win_size);
+                let new_hover = hit_test_toolbar(cursor_pos, win_size);
+                if new_hover != hovered_btn {
+                    hovered_btn = new_hover;
+                    dirty = true;
+                }
                 if pointer_down {
                     if let Some((gx, gy)) = map_pointer_to_guest(cursor_pos, win_size, guest_size) {
                         let msg = dispatch_control(
@@ -562,6 +588,7 @@ pub fn run_viewer_with_options(
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                dirty = true;
                 let size = window.inner_size();
                 let win_size = (size.width, size.height);
                 match state {
@@ -694,6 +721,7 @@ pub fn run_viewer_with_options(
                 }
             }
             WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                dirty = true;
                 let pressed = key_ev.state == ElementState::Pressed;
                 let ctrl = modifiers.control_key() || modifiers.super_key();
                 if pressed && ctrl {
@@ -748,18 +776,21 @@ pub fn run_viewer_with_options(
                     }
                 }
             }
-            WindowEvent::DroppedFile(path) => match validate_dropped_apk(&path) {
-                Ok(valid) => {
-                    toast = Some(format!(
-                        "APK queued: {}",
-                        valid.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk")
-                    ));
-                    on_event(ViewerEvent::DropApk(valid));
+            WindowEvent::DroppedFile(path) => {
+                dirty = true;
+                match validate_dropped_apk(&path) {
+                    Ok(valid) => {
+                        toast = Some(format!(
+                            "APK queued: {}",
+                            valid.file_name().and_then(|n| n.to_str()).unwrap_or("app.apk")
+                        ));
+                        on_event(ViewerEvent::DropApk(valid));
+                    }
+                    Err(e) => {
+                        toast = Some(format!("Rejected: {}", e));
+                    }
                 }
-                Err(e) => {
-                    toast = Some(format!("Rejected: {}", e));
-                }
-            },
+            }
             WindowEvent::RedrawRequested => {
                 if let Some(ref live_arc) = live_status_opt {
                     if let Ok(guard) = live_arc.lock() {
@@ -779,17 +810,44 @@ pub fn run_viewer_with_options(
                     .as_ref()
                     .and_then(|n| n.lock().ok().map(|g| g.clone()))
                     .unwrap_or(UpdateNotification::None);
+                let mut has_new_video_frame = false;
                 let stream_state = if let Some(stream) = &stream_opt {
                     if let Some((seq, frame)) = stream.take_if_newer(last_frame_seq) {
                         last_frame_seq = seq;
                         guest_size = (frame.width.max(1), frame.height.max(1));
                         landscape = guest_size.0 > guest_size.1;
                         current_live_frame = Some(frame);
+                        has_new_video_frame = true;
                     }
                     stream.state()
                 } else {
                     StreamState::Standby
                 };
+
+                let status_sig = (
+                    status.vm_running,
+                    status.vm_state_label.clone(),
+                    status.adb_label.clone(),
+                    status.setup_logs.len(),
+                    status.setup_logs.last().cloned(),
+                    status.setup_phase.clone(),
+                );
+                if stream_state != last_stream_state
+                    || update_note != last_update_note
+                    || status_sig != last_status_sig
+                {
+                    dirty = true;
+                }
+                let is_setup_running = matches!(status.setup_phase, SetupPhase::Running { .. });
+                if !should_redraw_frame(
+                    capture_mode,
+                    dirty,
+                    has_new_video_frame,
+                    current_live_frame.is_some(),
+                    is_setup_running,
+                ) {
+                    return;
+                }
 
                 render_ui_frame(
                     &mut canvas,
@@ -804,6 +862,10 @@ pub fn run_viewer_with_options(
                     &stream_state,
                     &update_note,
                 );
+                last_stream_state = stream_state;
+                last_update_note = update_note;
+                last_status_sig = status_sig;
+                dirty = false;
                 if let Err(e) = renderer.render(&canvas) {
                     if let Ok(mut slot) = first_err_cb.lock() {
                         *slot = Some(e);

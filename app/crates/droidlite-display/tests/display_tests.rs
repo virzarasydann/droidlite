@@ -7,7 +7,7 @@ use droidlite_display::{
     encode_control_message, encode_scrcpy_v2_control, find_ffmpeg_binary, hit_test_action_button,
     hit_test_enable_accel_button, hit_test_toolbar, hit_test_update_banner, map_pointer_to_guest,
     parse_raw_screencap, parse_scrcpy_video_header, render::render_ui_frame, render::Canvas,
-    toolbar_button_event, toolbar_button_release_event, validate_dropped_apk,
+    should_redraw_frame, toolbar_button_event, toolbar_button_release_event, validate_dropped_apk,
     viewer::action_button_rect, ControlMessage, DecoderChain, DisplayConfig, DisplayError,
     H264Decoder, ScrcpyStreamHandle, SetupPhase, StreamState, ToolbarButton, TouchAction,
     UpdateBannerAction, UpdateNotification, VideoFrame, ViewerEvent, ViewerStatusInfo,
@@ -252,6 +252,22 @@ fn toolbar_button_release_event_emits_key_up_for_nav_keys_only() {
         }))
     );
     assert_eq!(toolbar_button_release_event(ToolbarButton::Rotate), None);
+}
+
+#[test]
+fn should_redraw_frame_skips_idle_live_frames_and_redraws_on_events_or_capture() {
+    // Idle live stream: skip redundant 60Hz CPU software canvas rasterization.
+    assert!(!should_redraw_frame(false, false, false, true, false));
+    // New decoded video frame: redraw immediately.
+    assert!(should_redraw_frame(false, false, true, true, false));
+    // Local UI interaction / resize / toast / status change: redraw immediately.
+    assert!(should_redraw_frame(false, true, false, true, false));
+    // Standby dashboard during setup spinner: redraw for spinner animation.
+    assert!(should_redraw_frame(false, false, false, false, true));
+    // Screenshot capture mode: always redraw until target frame count.
+    assert!(should_redraw_frame(true, false, false, true, false));
+    // Idle standby dashboard (no spinner, no dirty): skip redundant redraws.
+    assert!(!should_redraw_frame(false, false, false, false, false));
 }
 
 #[test]
